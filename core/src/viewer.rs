@@ -1,11 +1,10 @@
 //! Viewer: webrtcbin -> decodebin (hardware decode when available) -> native video window.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
-use futures_util::StreamExt;
 use gst::prelude::*;
 use gst_video::prelude::VideoOverlayExtManual;
 use tokio::sync::mpsc;
@@ -30,6 +29,9 @@ pub struct ViewConfig {
 pub struct ViewStats {
     pub video_frames: u64,
     pub audio_buffers: u64,
+    pub width: u32,
+    pub height: u32,
+    pub codec: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,8 +86,13 @@ pub struct Viewer {
     webrtc: gst::Element,
     streamer: Peer,
     sig: SignalingHandle,
+    headless: bool,
+    window_handle: Option<usize>,
     video_frames: Arc<AtomicU64>,
     audio_buffers: Arc<AtomicU64>,
+    video_width: Arc<AtomicU32>,
+    video_height: Arc<AtomicU32>,
+    video_codec: Arc<Mutex<Option<String>>>,
     volume: Arc<Mutex<f64>>,
     muted: Arc<AtomicBool>,
     volume_elem: Arc<Mutex<Option<gst::Element>>>,
@@ -119,21 +126,9 @@ impl Viewer {
         webrtc.set_property("latency", 120u32);
         pipeline.add(&webrtc)?;
 
-        if let (false, Some(hwnd)) = (headless, window_handle) {
-            if let Some(bus) = pipeline.bus() {
-                bus.set_sync_handler(move |_, msg| {
-                    if gst_video::is_video_overlay_prepare_window_handle_message(msg) {
-                        if let Some(src) = msg.src() {
-                            if let Some(overlay) = src.dynamic_cast_ref::<gst_video::VideoOverlay>() {
-                                unsafe {
-                                    overlay.set_window_handle(hwnd);
-                                }
-                            }
-                        }
-                    }
-                    gst::BusSyncReply::Pass
-                });
-            }
+        let effective_hwnd = if headless { None } else { window_handle };
+        if effective_hwnd.is_some() {
+            install_sync_handler(&pipeline, effective_hwnd, None);
         }
 
         {
@@ -152,12 +147,22 @@ impl Viewer {
 
         let video_frames = Arc::new(AtomicU64::new(0));
         let audio_buffers = Arc::new(AtomicU64::new(0));
+        let video_width = Arc::new(AtomicU32::new(0));
+        let video_height = Arc::new(AtomicU32::new(0));
+        let video_codec: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let volume = Arc::new(Mutex::new(1.0f64));
         let muted = Arc::new(AtomicBool::new(false));
         let volume_elem: Arc<Mutex<Option<gst::Element>>> = Arc::new(Mutex::new(None));
-        let (vf, ab, vol_val, mute_val, vol_el) =
-            (video_frames.clone(), audio_buffers.clone(), volume.clone(), muted.clone(), volume_elem.clone());
-        let embedded = window_handle.is_some();
+        let (vf, ab, vw, vh, vc, vol_val, mute_val, vol_el) = (
+            video_frames.clone(),
+            audio_buffers.clone(),
+            video_width.clone(),
+            video_height.clone(),
+            video_codec.clone(),
+            volume.clone(),
+            muted.clone(),
+            volume_elem.clone(),
+        );
         let pipe_weak = pipeline.downgrade();
         webrtc.connect_pad_added(move |_, pad| {
             if pad.direction() != gst::PadDirection::Src {
@@ -168,9 +173,12 @@ impl Viewer {
                 &pipeline,
                 pad,
                 headless,
-                embedded,
+                effective_hwnd,
                 vf.clone(),
                 ab.clone(),
+                vw.clone(),
+                vh.clone(),
+                vc.clone(),
                 vol_val.clone(),
                 mute_val.clone(),
                 vol_el.clone(),
@@ -184,8 +192,13 @@ impl Viewer {
             webrtc,
             streamer,
             sig,
+            headless,
+            window_handle: effective_hwnd,
             video_frames,
             audio_buffers,
+            video_width,
+            video_height,
+            video_codec,
             volume,
             muted,
             volume_elem,
@@ -211,7 +224,20 @@ impl Viewer {
         ViewStats {
             video_frames: self.video_frames.load(Ordering::Relaxed),
             audio_buffers: self.audio_buffers.load(Ordering::Relaxed),
+            width: self.video_width.load(Ordering::Relaxed),
+            height: self.video_height.load(Ordering::Relaxed),
+            codec: self.video_codec.lock().unwrap().clone(),
         }
+    }
+
+    /// Returns an async stream of pipeline bus messages while preserving any
+    /// `VideoOverlay` window-handle binding (unlike `gst::Bus::stream()`, which
+    /// overwrites the bus sync handler).
+    pub fn bus_messages(&self) -> mpsc::UnboundedReceiver<gst::Message> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let hwnd = if self.headless { None } else { self.window_handle };
+        install_sync_handler(&self.pipeline, hwnd, Some(tx));
+        rx
     }
 
     /// Whether this connection goes through a TURN relay (None while connecting).
@@ -296,7 +322,7 @@ impl Viewer {
             .into_iter()
             .flatten()
             .find(|e| e.find_property("fullscreen").is_some())?;
-        configure_video_sink(&sink, false);
+        configure_video_sink(&sink, None);
         let on = !sink.property::<bool>("fullscreen");
         sink.set_property("fullscreen", on);
         Some(on)
@@ -319,7 +345,7 @@ impl Viewer {
         duration: Option<Duration>,
     ) -> Result<ViewEnd> {
         self.start()?;
-        let mut bus_stream = self.pipeline.bus().expect("bus").stream();
+        let mut bus_rx = self.bus_messages();
         let deadline = duration.map(|d| Instant::now() + d);
         let mut tick = tokio::time::interval(Duration::from_secs(2));
         let (mut last_frames, mut last_at) = (0u64, Instant::now());
@@ -335,7 +361,7 @@ impl Viewer {
                     },
                     None => break Err(anyhow::anyhow!("lost connection to signaling server")),
                 },
-                Some(msg) = bus_stream.next() => match self.handle_bus(&msg) {
+                Some(msg) = bus_rx.recv() => match self.handle_bus(&msg) {
                     Ok(Some(end)) => break Ok(end),
                     Ok(None) => {}
                     Err(e) => break Err(e),
@@ -360,13 +386,60 @@ impl Viewer {
     }
 }
 
-fn configure_video_sink(elem: &gst::Element, embedded: bool) {
+fn install_sync_handler(
+    pipeline: &gst::Pipeline,
+    window_handle: Option<usize>,
+    tx: Option<mpsc::UnboundedSender<gst::Message>>,
+) {
+    let Some(bus) = pipeline.bus() else { return };
+    bus.unset_sync_handler();
+    bus.set_sync_handler(move |_, msg| {
+        if let Some(hwnd) = window_handle {
+            if gst_video::is_video_overlay_prepare_window_handle_message(msg) {
+                if let Some(src) = msg.src() {
+                    if let Some(overlay) = src.dynamic_cast_ref::<gst_video::VideoOverlay>() {
+                        unsafe {
+                            overlay.set_window_handle(hwnd);
+                        }
+                    }
+                }
+                if tx.is_some() {
+                    return gst::BusSyncReply::Drop;
+                }
+            }
+        }
+        if let Some(tx) = &tx {
+            let _ = tx.send(msg.clone());
+            gst::BusSyncReply::Drop
+        } else {
+            gst::BusSyncReply::Pass
+        }
+    });
+}
+
+fn update_resolution(caps: &gst::CapsRef, w: &AtomicU32, h: &AtomicU32) {
+    if let Some(s) = caps.structure(0) {
+        if let (Ok(width), Ok(height)) = (s.get::<i32>("width"), s.get::<i32>("height")) {
+            if width > 0 && height > 0 {
+                w.store(width as u32, Ordering::Relaxed);
+                h.store(height as u32, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+fn configure_video_sink(elem: &gst::Element, window_handle: Option<usize>) {
     // d3d11videosink ignores `fullscreen` unless `fullscreen-toggle-mode`
     // includes `property`; enable Alt+Enter on d3d11/d3d12 as well.
     encoder::set_if(elem, "fullscreen-toggle-mode", "property+alt-enter");
     encoder::set_if(elem, "fullscreen-on-alt-enter", "true");
-    if embedded {
+    if let Some(hwnd) = window_handle {
         encoder::set_if(elem, "error-on-closed", "false");
+        if let Some(overlay) = elem.dynamic_cast_ref::<gst_video::VideoOverlay>() {
+            unsafe {
+                overlay.set_window_handle(hwnd);
+            }
+        }
     }
 }
 
@@ -375,13 +448,23 @@ fn on_incoming_stream(
     pipeline: &gst::Pipeline,
     pad: &gst::Pad,
     headless: bool,
-    embedded: bool,
+    window_handle: Option<usize>,
     video_frames: Arc<AtomicU64>,
     audio_buffers: Arc<AtomicU64>,
+    video_width: Arc<AtomicU32>,
+    video_height: Arc<AtomicU32>,
+    video_codec: Arc<Mutex<Option<String>>>,
     volume: Arc<Mutex<f64>>,
     muted: Arc<AtomicBool>,
     volume_elem: Arc<Mutex<Option<gst::Element>>>,
 ) -> Result<()> {
+    let incoming_codec = pad
+        .current_caps()
+        .and_then(|c| c.structure(0).and_then(|s| s.get::<String>("encoding-name").ok()))
+        .map(|s| match s.to_ascii_uppercase().as_str() {
+            "H264" => "H.264".to_string(),
+            other => other.to_string(),
+        });
     let decodebin = gst::ElementFactory::make("decodebin").build()?;
     let pipe_weak = pipeline.downgrade();
     decodebin.connect_pad_added(move |_, dpad| {
@@ -393,6 +476,9 @@ fn on_incoming_stream(
             .map(|s| s.name().to_string())
             .unwrap_or_default();
         let (desc, counter, is_video) = if media.starts_with("video/") {
+            if let Some(ref c) = incoming_codec {
+                *video_codec.lock().unwrap() = Some(c.clone());
+            }
             let sink = if headless { "fakesink sync=false" } else { "autovideosink" };
             (format!("queue max-size-buffers=3 ! {sink}"), video_frames.clone(), true)
         } else if media.starts_with("audio/") {
@@ -409,7 +495,7 @@ fn on_incoming_stream(
         let res: Result<()> = (|| {
             let bin = gst::parse::bin_from_description(&desc, true)?;
             if is_video && !headless {
-                bin.connect_deep_element_added(move |_, _, elem| configure_video_sink(elem, embedded));
+                bin.connect_deep_element_added(move |_, _, elem| configure_video_sink(elem, window_handle));
             }
             if !is_video && !headless {
                 if let Some(vol) = bin.by_name("watch-vol") {
@@ -425,6 +511,20 @@ fn on_incoming_stream(
                 counter.fetch_add(1, Ordering::Relaxed);
                 gst::PadProbeReturn::Ok
             });
+            if is_video {
+                if let Some(c) = dpad.current_caps() {
+                    update_resolution(&c, &video_width, &video_height);
+                }
+                let (vw, vh) = (video_width.clone(), video_height.clone());
+                sink.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
+                    if let Some(gst::PadProbeData::Event(ev)) = &info.data {
+                        if let gst::EventView::Caps(c) = ev.view() {
+                            update_resolution(c.caps(), &vw, &vh);
+                        }
+                    }
+                    gst::PadProbeReturn::Ok
+                });
+            }
             dpad.link(&sink)?;
             Ok(())
         })();

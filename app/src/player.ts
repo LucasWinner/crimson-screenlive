@@ -7,6 +7,9 @@ interface WatchStatus {
   streamerId: string | null;
   streamerName: string | null;
   fps: number;
+  width: number;
+  height: number;
+  codec: string | null;
   relayed: boolean;
   rttMs: number | null;
   lossPct: number | null;
@@ -43,9 +46,14 @@ function renderWatch(w: WatchStatus) {
   watchName.textContent = w.streamerName ?? "";
   watchRelay.hidden = !w.relayed;
   if (w.fps > 0) {
+    const parts: string[] = [];
+    if (w.height > 0) parts.push(`${w.height}p`);
+    parts.push(`${w.fps} fps`);
+    if (w.codec) parts.push(w.codec);
     const health = formatHealth(w.rttMs, w.lossPct);
-    const path = w.relayed ? "" : " · conexão direta";
-    watchStats.textContent = `${w.fps} fps${health ? ` · ${health}` : ""}${path}`;
+    if (health) parts.push(health);
+    if (!w.relayed) parts.push("conexão direta");
+    watchStats.textContent = parts.join(" · ");
   } else {
     watchStats.textContent = "Conectando…";
   }

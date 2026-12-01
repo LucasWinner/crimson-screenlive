@@ -3,6 +3,14 @@
 Todas as mudanças notáveis neste projeto são documentadas neste arquivo.
 O formato é baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e este projeto segue [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
+## [1.0.1] - 2026-12-01
+
+### Corrigido
+- **Vídeo embutido no player (Windows):** corrigido conflito entre `bus.stream()` e `bus.set_sync_handler()` que fazia o `Direct3D12 Renderer` abrir em uma janela separada em vez de renderizar dentro da janela do player (`PlayerSurface`). Agora `Viewer::bus_messages()` unifica o `sync_handler` e aplica o `HWND` diretamente no `VideoOverlay` do sink.
+
+### Adicionado
+- **Qualidade da transmissão no player:** a barra de status ao assistir agora exibe resolução e codec em tempo real junto do FPS (ex.: `1440p · 60 fps · AV1`).
+
 ## [1.0.0] - 2026-11-24
 
 ### Adicionado
