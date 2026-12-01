@@ -152,6 +152,9 @@ pub struct WatchStatus {
     streamer_id: Option<String>,
     streamer_name: Option<String>,
     fps: f64,
+    width: u32,
+    height: u32,
+    codec: Option<String>,
     /// Our connection to the streamer goes through the TURN relay.
     relayed: bool,
     rtt_ms: Option<f64>,
@@ -512,11 +515,10 @@ fn start_watching_peer(
         };
         let bus_task = {
             let (app, shared) = (app.clone(), shared.clone());
-            let bus = viewer.pipeline().bus().expect("bus");
             let v = viewer.clone();
             tauri::async_runtime::spawn(async move {
-                let mut msgs = bus.stream();
-                while let Some(msg) = msgs.next().await {
+                let mut msgs = v.bus_messages();
+                while let Some(msg) = msgs.recv().await {
                     let end = match v.handle_bus(&msg) {
                         Ok(None) => continue,
                         Ok(Some(ViewEnd::UserStopped)) => "closed".to_string(),
@@ -550,10 +552,14 @@ pub fn get_watch_state(state: State<'_, AppState>) -> WatchStatus {
     let Some(v) = guard.as_ref().and_then(|r| r.viewer.as_ref()).map(|v| v.obj.clone()) else {
         return WatchStatus::default();
     };
+    let stats = v.stats();
     WatchStatus {
         active: true,
         streamer_id: Some(v.streamer().id.clone()),
         streamer_name: Some(v.streamer().name.clone()),
+        width: stats.width,
+        height: stats.height,
+        codec: stats.codec,
         ..Default::default()
     }
 }
@@ -842,7 +848,8 @@ async fn room_loop(app: AppHandle, shared: Shared, gen: u64, mut events: tokio::
                 }
                 match viewer {
                     Some(v) => {
-                        let frames = v.stats().video_frames;
+                        let stats = v.stats();
+                        let frames = stats.video_frames;
                         let fps = frames.saturating_sub(last_frames) as f64 / last_at.elapsed().as_secs_f64();
                         (last_frames, last_at) = (frames, Instant::now());
                         let v_stats = v.clone();
@@ -856,6 +863,9 @@ async fn room_loop(app: AppHandle, shared: Shared, gen: u64, mut events: tokio::
                             streamer_id: Some(v.streamer().id.clone()),
                             streamer_name: Some(v.streamer().name.clone()),
                             fps: fps.round(),
+                            width: stats.width,
+                            height: stats.height,
+                            codec: stats.codec,
                             relayed,
                             rtt_ms: link.rtt_ms,
                             loss_pct: link.loss_pct,
