@@ -117,6 +117,7 @@ struct Inner {
     pipeline: gst::Pipeline,
     raw_tee: gst::Element,
     high: VideoTier,
+    first_frame_encoded: Arc<AtomicBool>,
     compat_h264: Mutex<Option<VideoTier>>,
     low: Mutex<Option<VideoTier>>,
     atee: Option<gst::Element>,
@@ -256,6 +257,15 @@ impl Streamer {
             None => (None, None),
         };
 
+        let first_frame_encoded = Arc::new(AtomicBool::new(false));
+        if let Some(enc_src) = high.encoder.static_pad("src") {
+            let flag = first_frame_encoded.clone();
+            enc_src.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                flag.store(true, Ordering::Release);
+                gst::PadProbeReturn::Remove
+            });
+        }
+
         // Relayed viewers only save bandwidth if the main stream is above 720p.
         let relay_saver = cfg.relay_saver && cfg.format.height > RELAY_FORMAT.1;
         Ok(Self {
@@ -263,6 +273,7 @@ impl Streamer {
                 pipeline,
                 raw_tee,
                 high,
+                first_frame_encoded,
                 compat_h264: Mutex::default(),
                 low: Mutex::default(),
                 atee,
@@ -358,6 +369,42 @@ impl Streamer {
         self.inner.pipeline.set_state(gst::State::Playing).context("could not start capture pipeline")?;
         self.inner.send_sig(ClientMsg::Stream { streaming: true });
         Ok(())
+    }
+
+    /// Starts the pipeline and waits briefly for either the first encoded frame
+    /// or an immediate bus error (e.g. NVENC `Failed to open session` on hybrid GPUs).
+    pub fn start_and_verify(&self, timeout: std::time::Duration) -> Result<()> {
+        self.inner.pipeline.set_state(gst::State::Playing).context("could not start capture pipeline")?;
+        let bus = self.inner.pipeline.bus().context("missing pipeline bus")?;
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if self.inner.first_frame_encoded.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            if let Some(msg) = bus.timed_pop_filtered(
+                Some(gst::ClockTime::from_mseconds(25)),
+                &[gst::MessageType::Error, gst::MessageType::Eos],
+            ) {
+                match msg.view() {
+                    gst::MessageView::Error(e) => {
+                        anyhow::bail!("{} ({})", e.error(), e.debug().unwrap_or_default());
+                    }
+                    gst::MessageView::Eos(_) => anyhow::bail!("capture pipeline ended unexpectedly"),
+                    _ => {}
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                return Ok(());
+            }
+        }
+    }
+
+    pub fn announce(&self) {
+        self.inner.send_sig(ClientMsg::Stream { streaming: true });
+    }
+
+    pub fn abort_unannounced(&self) {
+        let _ = self.inner.pipeline.set_state(gst::State::Null);
     }
 
     /// Replaces the signaling handle after an automatic room reconnect while

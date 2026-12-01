@@ -329,13 +329,14 @@ pub async fn start_stream(
             None => msg,
         }
     })?;
-    let spec = encoder::pick_for_codec(None, codec).map_err(|e| {
-        if codec == encoder::Codec::Av1 {
+    let candidates = encoder::candidates_for_codec(codec);
+    if candidates.is_empty() {
+        return Err(if codec == encoder::Codec::Av1 {
             "sua placa de vídeo não tem codificador AV1 por hardware. Mude o codec para Automático ou H.264 em ⚙️ Configurações.".into()
         } else {
-            format!("{e:#}")
-        }
-    })?;
+            "nenhum codificador de vídeo encontrado (verifique os plugins do GStreamer)".into()
+        });
+    }
     let shared = state.room.clone();
     let (gen, sig, ice) = {
         let guard = shared.lock().unwrap();
@@ -346,7 +347,6 @@ pub async fn start_stream(
         (room.generation, room.sig.clone(), room.ice.clone())
     };
 
-    let (format, target_kbps) = quality(&quality_preset, spec.codec, bitrate_override);
     let video = if let Some(hwnd) = window_hwnd {
         VideoSource::Window(hwnd)
     } else {
@@ -359,22 +359,41 @@ pub async fn start_stream(
             None => VideoSource::MonitorIndex(0),
         }
     };
-    let cfg = StreamConfig {
-        video,
-        audio,
-        format,
-        bitrate_kbps: target_kbps,
-        auto_bitrate: bitrate_override.is_none(),
-        codec,
-        encoder: Some(spec.factory.to_string()),
-        relay_saver: false,
-    };
 
     // Run on blocking pool so interactive OS capture pickers (e.g. Linux portal) don't block the UI thread.
-    let streamer = tauri::async_runtime::spawn_blocking(move || {
-        let s = Arc::new(Streamer::new(&cfg, sig, ice).map_err(|e| format!("{e:#}"))?);
-        s.start().map_err(|e| format!("{e:#}"))?;
-        Ok::<Arc<Streamer>, String>(s)
+    let (streamer, target_kbps) = tauri::async_runtime::spawn_blocking(move || {
+        let mut last_err = None;
+        for spec in candidates {
+            let (format, target_kbps) = quality(&quality_preset, spec.codec, bitrate_override);
+            let cfg = StreamConfig {
+                video: video.clone(),
+                audio,
+                format,
+                bitrate_kbps: target_kbps,
+                auto_bitrate: bitrate_override.is_none(),
+                codec,
+                encoder: Some(spec.factory.to_string()),
+                relay_saver: false,
+            };
+            match Streamer::new(&cfg, sig.clone(), ice.clone()) {
+                Ok(s) => match s.start_and_verify(Duration::from_millis(1500)) {
+                    Ok(()) => {
+                        s.announce();
+                        return Ok((Arc::new(s), target_kbps));
+                    }
+                    Err(e) => {
+                        log::warn!("encoder {} failed to start: {e:#}; trying next fallback", spec.factory);
+                        s.abort_unannounced();
+                        last_err = Some(format!("{e:#}"));
+                    }
+                },
+                Err(e) => {
+                    log::warn!("encoder {} failed to build: {e:#}; trying next fallback", spec.factory);
+                    last_err = Some(format!("{e:#}"));
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| "nenhum codificador de vídeo funcionou".into()))
     })
     .await
     .map_err(|e| format!("falha ao iniciar captura: {e}"))??;

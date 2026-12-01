@@ -3,6 +3,11 @@
 Todas as mudanças notáveis neste projeto são documentadas neste arquivo.
 O formato é baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e este projeto segue [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
+## [1.0.2] - 2026-12-01
+
+### Corrigido
+- **Fallback automático de encoder (notebooks com vídeo híbrido):** se o encoder selecionado falhar ao abrir sessão na inicialização (como `nvd3d11h264enc` / `nvd3d11av1enc` quando a tela está na GPU integrada e o contexto D3D11 não pertence à NVIDIA), o app agora testa e troca automaticamente para o próximo encoder compatível (`nvh264enc` / `nvav1enc` mantendo a GPU dedicada NVIDIA, ou Quick Sync / Media Foundation / OpenH264).
+
 ## [1.0.1] - 2026-12-01
 
 ### Corrigido

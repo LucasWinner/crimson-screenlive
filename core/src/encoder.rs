@@ -79,6 +79,15 @@ pub fn available() -> Vec<EncoderSpec> {
     CANDIDATES.iter().copied().filter(usable).collect()
 }
 
+pub fn candidates_for_codec(codec: Codec) -> Vec<EncoderSpec> {
+    let avail = available();
+    match codec {
+        Codec::Auto => avail,
+        Codec::Av1 => avail.into_iter().filter(|c| c.codec == VideoCodec::Av1).collect(),
+        Codec::H264 => avail.into_iter().filter(|c| c.codec == VideoCodec::H264).collect(),
+    }
+}
+
 pub fn pick(preferred: Option<&str>) -> Result<EncoderSpec> {
     pick_for_codec(preferred, Codec::Auto)
 }
@@ -93,13 +102,7 @@ pub fn pick_for_codec(preferred: Option<&str>, codec: Codec) -> Result<EncoderSp
         }
         return Ok(*spec);
     }
-    let avail = available();
-    let found = match codec {
-        Codec::Auto => avail.into_iter().next(),
-        Codec::Av1 => avail.into_iter().find(|c| c.codec == VideoCodec::Av1),
-        Codec::H264 => avail.into_iter().find(|c| c.codec == VideoCodec::H264),
-    };
-    match found {
+    match candidates_for_codec(codec).into_iter().next() {
         Some(spec) => Ok(spec),
         None => match codec {
             Codec::Av1 => bail!("no hardware AV1 encoder found on this machine"),
