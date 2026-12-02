@@ -3,6 +3,12 @@
 Todas as mudanças notáveis neste projeto são documentadas neste arquivo.
 O formato é baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e este projeto segue [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
+## [1.0.3] - 2026-12-01
+
+### Corrigido
+- **Congelamento ao parar transmissão ou fechar player:** `Streamer::stop()` e `Viewer::stop()` agora executam em thread em segundo plano em vez de bloquear a thread principal da UI/Win32 durante `set_state(Null)` e limpeza DXGI/WASAPI.
+- **Diagnóstico de falha ao assistir:** falhas de `ice-connection-state` e erros ao vincular o stream no `decodebin`/sink agora são reportados na UI em vez de manterem o player travado em "Conectando…".
+
 ## [1.0.2] - 2026-12-01
 
 ### Corrigido

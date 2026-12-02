@@ -101,6 +101,29 @@ struct Active<T> {
     bus_task: JoinHandle<()>,
 }
 
+trait Stoppable: Send + Sync + 'static {
+    fn stop_pipeline(&self);
+}
+
+impl Stoppable for Streamer {
+    fn stop_pipeline(&self) {
+        self.stop();
+    }
+}
+
+impl Stoppable for Viewer {
+    fn stop_pipeline(&self) {
+        self.stop();
+    }
+}
+
+/// Tears down a GStreamer pipeline off the Win32/Tauri UI thread so
+/// `set_state(Null)` and DXGI/WASAPI teardown never freeze the window.
+fn stop_active_in_background<T: Stoppable>(active: Active<T>) {
+    active.bus_task.abort();
+    std::thread::spawn(move || active.obj.stop_pipeline());
+}
+
 struct Room {
     generation: u64,
     server: Server,
@@ -479,8 +502,7 @@ pub fn watch(app: AppHandle, state: State<'_, AppState>, peer_id: String) -> Cmd
         (room.generation, peer, room.sig.clone(), room.ice.clone(), room.viewer.take())
     };
     if let Some(old) = old {
-        old.bus_task.abort();
-        old.obj.stop();
+        stop_active_in_background(old);
     }
     start_watching_peer(&app, &shared, gen, peer, sig, ice)
 }
@@ -552,8 +574,7 @@ fn start_watching_peer(
         room.viewer.replace(Active { obj: viewer, bus_task })
     };
     if let Some(old) = displaced {
-        old.bus_task.abort();
-        old.obj.stop();
+        stop_active_in_background(old);
     }
 
     let _ = app.emit("watch-status", status.clone());
@@ -670,12 +691,10 @@ async fn join(app: AppHandle, shared: Shared, server: Server, code: String, name
 
 fn shutdown(mut room: Room) {
     if let Some(s) = room.streamer.take() {
-        s.bus_task.abort();
-        s.obj.stop();
+        stop_active_in_background(s);
     }
     if let Some(v) = room.viewer.take() {
-        v.bus_task.abort();
-        v.obj.stop();
+        stop_active_in_background(v);
     }
     room.sig.close();
     if let Some(t) = room.loop_task.take() {
@@ -750,8 +769,7 @@ async fn room_loop(app: AppHandle, shared: Shared, gen: u64, mut events: tokio::
                         };
                         events = new_events;
                         if let Some(old) = old_viewer {
-                            old.bus_task.abort();
-                            old.obj.stop();
+                            stop_active_in_background(old);
                         }
                         if let Some(s) = streamer {
                             s.reconnected(sig.clone(), ice.clone());
@@ -962,8 +980,7 @@ fn end_stream(app: &AppHandle, shared: &Shared, gen: u64, error: Option<String>)
     };
     let had_stream = active.is_some();
     if let Some(s) = active {
-        s.bus_task.abort();
-        s.obj.stop();
+        stop_active_in_background(s);
     }
     if had_stream || error.is_some() {
         let _ = app.emit("stream-status", StreamStatus { error, ..Default::default() });
@@ -981,9 +998,8 @@ fn end_watch(app: &AppHandle, shared: &Shared, gen: u64, which: &Arc<Viewer>, re
         }
     };
     if let Some(v) = active {
-        v.bus_task.abort();
-        v.obj.stop();
         hide_player_window(app);
         let _ = app.emit("watch-status", WatchStatus { ended: Some(reason), ..Default::default() });
+        stop_active_in_background(v);
     }
 }
