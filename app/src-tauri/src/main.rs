@@ -173,23 +173,29 @@ fn main() {
                     api.prevent_close();
                     let _ = window.set_fullscreen(false);
                     let _ = window.hide();
+                    let surf_state = window.app_handle().state::<Mutex<Option<PlayerSurface>>>();
+                    if let Some(surf) = surf_state.lock().unwrap().as_ref() {
+                        surf.set_fullscreen(false);
+                    }
                     window.app_handle().state::<AppState>().stop_active_watch(window.app_handle());
                 }
             }
             tauri::WindowEvent::Resized(size) if window.label() == "player" => {
+                let fs = window.is_fullscreen().unwrap_or(false);
                 let scale = window.scale_factor().unwrap_or(1.0);
                 let surf_state = window.app_handle().state::<Mutex<Option<PlayerSurface>>>();
                 let guard = surf_state.lock().unwrap();
                 if let Some(surf) = guard.as_ref() {
-                    surf.resize(size.width, size.height, scale);
+                    surf.sync(fs, size.width, size.height, scale);
                 }
             }
             tauri::WindowEvent::ScaleFactorChanged { scale_factor, .. } if window.label() == "player" => {
                 if let Ok(size) = window.inner_size() {
+                    let fs = window.is_fullscreen().unwrap_or(false);
                     let surf_state = window.app_handle().state::<Mutex<Option<PlayerSurface>>>();
                     let guard = surf_state.lock().unwrap();
                     if let Some(surf) = guard.as_ref() {
-                        surf.resize(size.width, size.height, *scale_factor);
+                        surf.sync(fs, size.width, size.height, *scale_factor);
                     }
                 }
             }

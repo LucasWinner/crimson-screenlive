@@ -3,6 +3,15 @@
 Todas as mudanças notáveis neste projeto são documentadas neste arquivo.
 O formato é baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e este projeto segue [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
+## [1.0.4] - 2026-12-01
+
+### Adicionado
+- **Barra do player auto-ocultável em tela cheia (Windows):** no modo tela cheia do player integrado, a barra inferior de controles se oculta automaticamente após 1,8 s de inatividade (expandindo o vídeo para 100% da tela) e reaparece ao mover o mouse para a borda inferior ou arrastar o volume.
+- **Teste E2E visual automatizado (`scripts/e2e-visual.mjs`):** sobe servidor local, abre duas instâncias isoladas (`SCREENLIVE_CONFIG_DIR` + CDP), cria/entra em sala, transmite janela de teste, valida vídeo embutido sem janela separada, valida ocultação da barra em tela cheia e salva prints de todas as etapas em `target/e2e-screenshots/`.
+
+### Corrigido
+- **Atalho `Alt+Enter` em tela cheia no player embutido:** desativado `fullscreen-on-alt-enter` no sink D3D11/D3D12 quando embutido no Tauri para evitar conflito com o gerenciamento de tela cheia da janela do player; cliques no vídeo também não roubam foco de teclado da janela ativa.
+
 ## [1.0.3] - 2026-12-01
 
 ### Corrigido

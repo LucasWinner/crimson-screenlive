@@ -449,17 +449,19 @@ fn update_resolution(caps: &gst::CapsRef, w: &AtomicU32, h: &AtomicU32) {
 }
 
 fn configure_video_sink(elem: &gst::Element, window_handle: Option<usize>) {
-    // d3d11videosink ignores `fullscreen` unless `fullscreen-toggle-mode`
-    // includes `property`; enable Alt+Enter on d3d11/d3d12 as well.
-    encoder::set_if(elem, "fullscreen-toggle-mode", "property+alt-enter");
-    encoder::set_if(elem, "fullscreen-on-alt-enter", "true");
     if let Some(hwnd) = window_handle {
         encoder::set_if(elem, "error-on-closed", "false");
+        encoder::set_if(elem, "fullscreen-on-alt-enter", "false");
         if let Some(overlay) = elem.dynamic_cast_ref::<gst_video::VideoOverlay>() {
             unsafe {
                 overlay.set_window_handle(hwnd);
             }
         }
+    } else {
+        // d3d11videosink ignores `fullscreen` unless `fullscreen-toggle-mode`
+        // includes `property`; enable Alt+Enter on d3d11/d3d12 as well.
+        encoder::set_if(elem, "fullscreen-toggle-mode", "property+alt-enter");
+        encoder::set_if(elem, "fullscreen-on-alt-enter", "true");
     }
 }
 

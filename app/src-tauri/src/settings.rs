@@ -83,6 +83,9 @@ impl Settings {
 }
 
 fn path(app: &AppHandle) -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("SCREENLIVE_CONFIG_DIR").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir).join("settings.json"));
+    }
     app.path().app_config_dir().ok().map(|d| d.join("settings.json"))
 }
 
