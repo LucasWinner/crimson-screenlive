@@ -246,8 +246,18 @@
         <p id="settings-error" class="form-error" hidden></p>
         <p id="settings-ok" class="form-ok" hidden></p>
         <div class="row-between">
-          <button type="button" id="check-update" class="link small">Verificar atualizações</button>
+          <div class="row">
+            <button type="button" id="check-update" class="link small">Verificar atualizações</button>
+            <button type="button" id="toggle-rollback" class="link small">Voltar versão</button>
+          </div>
           <span id="app-version" class="muted small"></span>
+        </div>
+        <div id="rollback-box" class="turn-usage" hidden>
+          <div class="row">
+            <select id="rollback-version" class="grow" aria-label="Versão anterior"></select>
+            <button type="button" id="install-rollback" class="btn ghost small">Instalar</button>
+          </div>
+          <p id="rollback-status" class="muted small">Baixa e valida a assinatura oficial do GitHub antes de instalar.</p>
         </div>
         <div class="row end">
           <button class="btn ghost" value="cancel">Cancelar</button>

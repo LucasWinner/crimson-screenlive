@@ -4,6 +4,7 @@
 mod player_win;
 mod room;
 mod settings;
+mod updater;
 
 use std::sync::Mutex;
 
@@ -218,6 +219,8 @@ fn main() {
             room::get_watch_volume,
             room::toggle_fullscreen,
             room::set_watch_volume,
+            updater::list_previous_releases,
+            updater::install_release,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Crimson ScreenLive")

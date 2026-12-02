@@ -3,6 +3,11 @@
 Todas as mudanças notáveis neste projeto são documentadas neste arquivo.
 O formato é baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e este projeto segue [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
+## [1.0.5] - Em desenvolvimento
+
+### Adicionado
+- **Voltar para versão anterior (rollback):** nova opção **Voltar versão** em ⚙️ Configurações que lista releases anteriores assinadas no GitHub (`latest.json`), valida a assinatura Ed25519 via `tauri-plugin-updater`, baixa/instala a versão escolhida preservando suas configurações e registra `skipVersion` para não re-sugerir automaticamente a versão anterior problemática na inicialização.
+
 ## [1.0.4] - 2026-12-01
 
 ### Adicionado

@@ -51,6 +51,7 @@ interface Settings {
   codec: "auto" | "av1" | "h264"; bitrateKbps: number | null;
   watchVolume: number; watchMuted: boolean;
   shortcutMute: string; shortcutStop: string;
+  skipVersion: string | null;
 }
 interface AppInfo { pid: number; exe: string; title: string }
 interface TurnUsageInfo { month: string; usedGb: number; capGb: number; turnCapped: boolean }
@@ -110,6 +111,11 @@ const ui = {
   updateSubtitle: $("update-subtitle"),
   installUpdate: $<HTMLButtonElement>("install-update"),
   checkUpdate: $<HTMLButtonElement>("check-update"),
+  toggleRollback: $<HTMLButtonElement>("toggle-rollback"),
+  rollbackBox: $("rollback-box"),
+  rollbackVersion: $<HTMLSelectElement>("rollback-version"),
+  installRollback: $<HTMLButtonElement>("install-rollback"),
+  rollbackStatus: $("rollback-status"),
   appVersion: $("app-version"),
   settingsDialog: $<HTMLDialogElement>("settings"),
   settingsForm: document.querySelector<HTMLFormElement>("#settings form")!,
@@ -145,6 +151,7 @@ let settings: Settings = {
   watchMuted: false,
   shortcutMute: "Ctrl+Shift+M",
   shortcutStop: "Ctrl+Shift+S",
+  skipVersion: null,
 };
 let sysInfo: SystemInfo | null = null;
 let pendingUpdate: Update | null = null;
@@ -647,6 +654,9 @@ async function checkForUpdate(manual = false) {
       if (manual) toast("Você já está na versão mais recente.", true);
       return;
     }
+    if (!manual && settings.skipVersion && update.version === settings.skipVersion) {
+      return;
+    }
     pendingUpdate = update;
     ui.updateTitle.textContent = `Nova versão v${update.version} disponível`;
     ui.updateSubtitle.textContent = update.body?.split("\n")[0]?.trim() || "Clique para baixar e atualizar automaticamente.";
@@ -663,6 +673,10 @@ ui.installUpdate.onclick = async () => {
   let downloaded = 0;
   let total = 0;
   try {
+    if (settings.skipVersion) {
+      settings.skipVersion = null;
+      await persist();
+    }
     await pendingUpdate.downloadAndInstall((ev) => {
       if (ev.event === "Started") {
         total = ev.data.contentLength ?? 0;
@@ -704,6 +718,58 @@ ui.setupManual.onclick = () => void openSettings();
 
 ui.refreshSources.onclick = () => void refreshCaptureSources().catch((e) => toast(friendly(e)));
 ui.checkUpdate.onclick = () => void checkForUpdate(true);
+
+interface ReleaseOption {
+  tag: string;
+  version: string;
+  publishedAt: string;
+}
+
+ui.toggleRollback.onclick = async () => {
+  const opening = ui.rollbackBox.hidden;
+  ui.rollbackBox.hidden = !opening;
+  if (!opening) return;
+  ui.rollbackVersion.innerHTML = `<option value="">Carregando versões…</option>`;
+  ui.installRollback.disabled = true;
+  ui.rollbackStatus.textContent = "Consultando versões anteriores no GitHub…";
+  try {
+    const releases = await invoke<ReleaseOption[]>("list_previous_releases");
+    if (!releases.length) {
+      ui.rollbackVersion.innerHTML = `<option value="">Nenhuma versão anterior encontrada</option>`;
+      ui.rollbackStatus.textContent = "Nenhuma versão anterior compatível disponível.";
+      return;
+    }
+    ui.rollbackVersion.innerHTML = releases
+      .map((r) => `<option value="${r.tag}">v${r.version}</option>`)
+      .join("");
+    ui.installRollback.disabled = false;
+    ui.rollbackStatus.textContent = "Baixa e valida a assinatura oficial do GitHub antes de instalar.";
+  } catch (e) {
+    ui.rollbackVersion.innerHTML = `<option value="">Erro ao carregar</option>`;
+    ui.rollbackStatus.textContent = friendly(e);
+  }
+};
+
+ui.installRollback.onclick = async () => {
+  const tag = ui.rollbackVersion.value;
+  if (!tag) return;
+  ui.installRollback.disabled = true;
+  ui.rollbackVersion.disabled = true;
+  ui.rollbackStatus.textContent = `Baixando ${tag}…`;
+  try {
+    await invoke("install_release", { tag });
+  } catch (e) {
+    ui.installRollback.disabled = false;
+    ui.rollbackVersion.disabled = false;
+    ui.rollbackStatus.textContent = friendly(e);
+  }
+};
+
+void listen<{ stage: string; pct: number | null }>("rollback-progress", (e) => {
+  if (e.payload.pct !== null) {
+    ui.rollbackStatus.textContent = `Baixando versão anterior… ${e.payload.pct}%`;
+  }
+});
 
 ui.leave.onclick = async () => {
   await invoke("leave_room").catch((e) => toast(friendly(e)));

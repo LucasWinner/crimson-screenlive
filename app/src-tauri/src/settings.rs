@@ -36,6 +36,8 @@ pub struct Settings {
     pub shortcut_mute: String,
     /// Global shortcut to stop active stream (empty = disabled).
     pub shortcut_stop: String,
+    /// Version ignored by automatic update checks (set after a rollback).
+    pub skip_version: Option<String>,
 }
 
 impl Default for Settings {
@@ -56,6 +58,7 @@ impl Default for Settings {
             watch_muted: false,
             shortcut_mute: "Ctrl+Shift+M".into(),
             shortcut_stop: "Ctrl+Shift+S".into(),
+            skip_version: None,
         }
     }
 }
