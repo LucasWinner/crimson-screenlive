@@ -93,6 +93,11 @@ fn hide_player_window(app: &AppHandle) {
         let _ = win.set_fullscreen(false);
         let _ = win.hide();
     }
+    if let Some(surf) = app.try_state::<Mutex<Option<PlayerSurface>>>() {
+        if let Some(p) = surf.lock().unwrap().as_ref() {
+            p.set_fullscreen(false);
+        }
+    }
 }
 
 /// A running pipeline plus the task watching its bus.
@@ -531,9 +536,10 @@ fn start_watching_peer(
             let _ = win.show();
             let _ = win.set_focus();
             if let (Ok(size), Ok(scale)) = (win.inner_size(), win.scale_factor()) {
+                let fs = win.is_fullscreen().unwrap_or(false);
                 if let Some(surf) = app.try_state::<Mutex<Option<PlayerSurface>>>() {
                     if let Some(p) = surf.lock().unwrap().as_ref() {
-                        p.resize(size.width, size.height, scale);
+                        p.sync(fs, size.width, size.height, scale);
                     }
                 }
             }
@@ -621,6 +627,15 @@ pub fn toggle_fullscreen(app: AppHandle, state: State<'_, AppState>) -> CmdResul
         if let Some(win) = app.get_webview_window("player") {
             let next = !win.is_fullscreen().unwrap_or(false);
             let _ = win.set_fullscreen(next);
+            if let Some(surf) = app.try_state::<Mutex<Option<PlayerSurface>>>() {
+                if let Some(p) = surf.lock().unwrap().as_ref() {
+                    if let (Ok(size), Ok(scale)) = (win.inner_size(), win.scale_factor()) {
+                        p.sync(next, size.width, size.height, scale);
+                    } else {
+                        p.set_fullscreen(next);
+                    }
+                }
+            }
             return Ok(next);
         }
     }

@@ -65,7 +65,7 @@ webrtcbin ──► decodebin
                 └── áudio ──► queue ──► volume ──► audioconvert ──► audioresample ──► autoaudiosink
 ```
 
-- No Windows, `PlayerSurface` cria uma janela filha Win32 (`WS_CHILD | WS_CLIPSIBLINGS`, `HWND_TOP`) dentro da janela Tauri `"player"` ocupando toda a área acima da barra inferior de `48 px` (`player.html`), permitindo controles nativos em WebView2 sem sobrepor ou causar flicker no vídeo DXGI.
+- No Windows, `PlayerSurface` cria uma janela filha Win32 (`WS_CHILD | WS_CLIPSIBLINGS`, `HWND_TOP`) dentro da janela Tauri `"player"` ocupando toda a área acima da barra inferior de `48 px` (`player.html`), permitindo controles nativos em WebView2 sem sobrepor ou causar flicker no vídeo DXGI. Em tela cheia, a barra se oculta automaticamente após 1,8 s sem o cursor na borda inferior (expandindo o vídeo para 100% da tela) e reaparece ao passar o mouse na parte de baixo.
 - Decodificadores AV1: `d3d11av1dec` / `d3d12av1dec` (hardware) e `dav1ddec` (CPU). H.264: `d3d11h264dec` / `d3d12h264dec` e `openh264dec`.
 
 ## Protocolo de sinalização (`core/src/protocol.rs` ↔ `signaling/src/index.ts`)

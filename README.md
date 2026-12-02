@@ -186,6 +186,9 @@ npm --prefix signaling run smoke -- https://seu-worker.workers.dev
 
 # Ponta a ponta (com servidor local rodando)
 bash scripts/e2e.sh
+
+# Ponta a ponta visual completo no Windows (2 instâncias reais + prints em target/e2e-screenshots/)
+node scripts/e2e-visual.mjs
 ```
 
 ### CLI de desenvolvimento (`screenlive-cli`)
