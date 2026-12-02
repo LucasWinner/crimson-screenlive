@@ -143,6 +143,17 @@ impl Viewer {
                     }
                 }
             });
+            let pipe_weak = pipeline.downgrade();
+            webrtc.connect_notify(Some("ice-connection-state"), move |w, _| {
+                use gst_webrtc::WebRTCICEConnectionState as S;
+                if matches!(w.property::<S>("ice-connection-state"), S::Failed) {
+                    if let Some(pipeline) = pipe_weak.upgrade() {
+                        let _ = pipeline.post_message(gst::message::Application::new(
+                            gst::Structure::new_empty("connection-failed"),
+                        ));
+                    }
+                }
+            });
         }
 
         let video_frames = Arc::new(AtomicU64::new(0));
@@ -304,6 +315,15 @@ impl Viewer {
                 if app.structure().is_some_and(|s| s.name() == "connection-failed") =>
             {
                 return Err(anyhow!("P2P connection failed (network/NAT blocked the connection)"));
+            }
+            gst::MessageView::Application(app)
+                if app.structure().is_some_and(|s| s.name() == "stream-error") =>
+            {
+                let msg = app
+                    .structure()
+                    .and_then(|s| s.get::<String>("message").ok())
+                    .unwrap_or_else(|| "could not play incoming stream".into());
+                return Err(anyhow!("{msg}"));
             }
             _ => {}
         }
@@ -530,7 +550,14 @@ fn on_incoming_stream(
         })();
         match res {
             Ok(()) => log::info!("playing {media}"),
-            Err(e) => log::error!("could not link {media}: {e:#}"),
+            Err(e) => {
+                log::error!("could not link {media}: {e:#}");
+                let _ = pipeline.post_message(gst::message::Application::new(
+                    gst::Structure::builder("stream-error")
+                        .field("message", format!("could not play {media}: {e:#}"))
+                        .build(),
+                ));
+            }
         }
     });
     pipeline.add(&decodebin)?;
