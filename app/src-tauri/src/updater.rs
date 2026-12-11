@@ -4,10 +4,11 @@
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_updater::UpdaterExt;
 use url::Url;
 
+use crate::room::AppState;
 use crate::settings;
 
 const RELEASES_API: &str = "https://api.github.com/repos/LucasWinner/crimson-screenlive/releases?per_page=10";
@@ -96,8 +97,13 @@ pub async fn list_previous_releases(app: AppHandle) -> Result<Vec<ReleaseOption>
 
 #[tauri::command]
 pub async fn install_release(app: AppHandle, tag: String) -> Result<(), String> {
-    let parsed = parse_semver(&tag).ok_or_else(|| "tag de versão inválida".to_string())?;
-    let normalized_tag = format!("v{}.{}.{}", parsed.0, parsed.1, parsed.2);
+    let trimmed = tag.trim().strip_prefix('v').unwrap_or(tag.trim());
+    let parsed = parse_semver(trimmed).ok_or_else(|| "tag de versão inválida".to_string())?;
+    let expected = format!("{}.{}.{}", parsed.0, parsed.1, parsed.2);
+    if trimmed != expected {
+        return Err("tag de versão inválida".to_string());
+    }
+    let normalized_tag = format!("v{expected}");
     let manifest_url = Url::parse(&format!("{DOWNLOAD_BASE}/{normalized_tag}/latest.json"))
         .map_err(|e| format!("URL inválida: {e}"))?;
 
@@ -113,13 +119,8 @@ pub async fn install_release(app: AppHandle, tag: String) -> Result<(), String> 
         .map_err(|e| format!("não foi possível verificar a versão {normalized_tag}: {e}"))?
         .ok_or_else(|| format!("a versão {normalized_tag} não possui pacote compatível"))?;
 
-    // Skip the current version on automatic startup checks so we don't prompt
-    // to re-install the version the user just rolled back from.
-    let mut saved = settings::load(&app);
-    saved.skip_version = Some(app.package_info().version.to_string());
-    let _ = settings::save_settings(app.clone(), saved);
-
     let app_ev = app.clone();
+    let app_fin = app.clone();
     let mut downloaded: u64 = 0;
     update
         .download_and_install(
@@ -131,11 +132,24 @@ pub async fn install_release(app: AppHandle, tag: String) -> Result<(), String> 
                     serde_json::json!({ "stage": "progress", "pct": pct }),
                 );
             },
-            || {},
+            move || {
+                let _ = app_fin.emit(
+                    "rollback-progress",
+                    serde_json::json!({ "stage": "installing", "pct": 100 }),
+                );
+            },
         )
         .await
         .map_err(|e| format!("falha ao instalar {normalized_tag}: {e}"))?;
 
+    // Skip the current version on automatic startup checks only after install succeeded.
+    let mut saved = settings::load(&app);
+    saved.skip_version = Some(app.package_info().version.to_string());
+    if let Err(e) = settings::save_json(&app, &saved) {
+        log::warn!("could not persist skipVersion after rollback: {e}");
+    }
+
+    app.state::<AppState>().shutdown();
     app.restart();
 }
 

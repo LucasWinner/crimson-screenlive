@@ -26,6 +26,8 @@ interface StreamStatus {
   h264Viewers: number;
   relayed: number;
   bitrateKbps: number;
+  targetBitrateKbps: number;
+  compensatedViewers: number;
   rttMs: number | null;
   lossPct: number | null;
   discordStartedLate: boolean;
@@ -52,6 +54,7 @@ interface Settings {
   watchVolume: number; watchMuted: boolean;
   shortcutMute: string; shortcutStop: string;
   skipVersion: string | null;
+  autoCompensate: boolean;
 }
 interface AppInfo { pid: number; exe: string; title: string }
 interface TurnUsageInfo { month: string; usedGb: number; capGb: number; turnCapped: boolean }
@@ -122,6 +125,7 @@ const ui = {
   settingsError: $("settings-error"),
   settingsOk: $("settings-ok"),
   openSettings: $("open-settings"),
+  autoCompensate: $<HTMLInputElement>("auto-compensate"),
   serverUrl: $<HTMLInputElement>("server-url"),
   serverKey: $<HTMLInputElement>("server-key"),
   toggleKey: $("toggle-key"),
@@ -152,6 +156,7 @@ let settings: Settings = {
   shortcutMute: "Ctrl+Shift+M",
   shortcutStop: "Ctrl+Shift+S",
   skipVersion: null,
+  autoCompensate: true,
 };
 let sysInfo: SystemInfo | null = null;
 let pendingUpdate: Update | null = null;
@@ -163,12 +168,12 @@ let busy = false;
 // ---- helpers
 
 let toastTimer: number | undefined;
-function toast(msg: string, ok = false) {
+function toast(msg: string, ok = false, durationMs = 4500) {
   ui.toast.textContent = msg;
   ui.toast.classList.toggle("ok", ok);
   ui.toast.hidden = false;
   clearTimeout(toastTimer);
-  toastTimer = window.setTimeout(() => (ui.toast.hidden = true), 4500);
+  toastTimer = window.setTimeout(() => (ui.toast.hidden = true), durationMs);
 }
 
 /** Turns backend errors into something a friend can understand. */
@@ -178,6 +183,8 @@ function friendly(e: unknown): string {
     return "Não foi possível conectar ao servidor. Verifique sua internet ou o endereço nas configurações.";
   if (/P2P connection failed/i.test(s))
     return "Não foi possível estabelecer conexão de vídeo com quem transmite (rede ou firewall bloqueou).";
+  if (/could not play incoming stream|not-negotiated|no decoder|av1dec|h264dec|decodebin/i.test(s))
+    return "Seu PC não conseguiu decodificar o vídeo recebido (codec ou driver de vídeo incompatível).";
   if (/invalid app key|chave de acesso/i.test(s))
     return "Chave de acesso inválida ou ausente para este servidor. Cole o convite csl1:... abaixo.";
   if (/room is full|409/i.test(s)) return "A sala está cheia.";
@@ -229,6 +236,8 @@ function showRoom(view: RoomView | null) {
       h264Viewers: 0,
       relayed: 0,
       bitrateKbps: 0,
+      targetBitrateKbps: 0,
+      compensatedViewers: 0,
       rttMs: null,
       lossPct: null,
       discordStartedLate: false,
@@ -293,6 +302,7 @@ function renderPeople() {
     li.textContent = "Ninguém mais por aqui ainda. Mande o código para seus amigos!";
     ui.people.append(li);
   }
+  renderQualityHint();
 }
 
 function formatHealth(rttMs: number | null, lossPct: number | null): string {
@@ -316,14 +326,24 @@ function renderStream(s: StreamStatus) {
   if (s.active) {
     const v = s.viewers === 1 ? "1 espectador" : `${s.viewers} espectadores`;
     const codecs = s.av1Viewers > 0 && s.h264Viewers > 0 ? ` (${s.av1Viewers} AV1 + ${s.h264Viewers} H.264)` : "";
-    const mbps = s.bitrateKbps > 0 ? ` · ${(s.bitrateKbps / 1000).toFixed(1).replace(".", ",")} Mbps` : "";
+    const fmtMbps = (kbps: number) => (kbps / 1000).toFixed(1).replace(".", ",");
+    const mbps =
+      s.bitrateKbps > 0
+        ? s.targetBitrateKbps > 0 && s.bitrateKbps < s.targetBitrateKbps
+          ? ` · ${fmtMbps(s.bitrateKbps)} / ${fmtMbps(s.targetBitrateKbps)} Mbps (balanceando)`
+          : ` · ${fmtMbps(s.bitrateKbps)} Mbps`
+        : "";
+    const comp =
+      s.compensatedViewers > 0
+        ? ` · ${s.compensatedViewers} compensado${s.compensatedViewers > 1 ? "s" : ""} (720p)`
+        : "";
     const health = s.viewers > 0 ? formatHealth(s.rttMs, s.lossPct) : "";
-    ui.streamStats.textContent = `${v}${codecs} · ${s.encoder ?? ""}${mbps}${health ? ` · ${health}` : ""}`;
+    ui.streamStats.textContent = `${v}${codecs} · ${s.encoder ?? ""}${mbps}${comp}${health ? ` · ${health}` : ""}`;
     ui.streamRelayText.textContent =
       s.relayed === 1 ? "1 espectador está recebendo pelo servidor (usa a cota do TURN)."
       : `${s.relayed} espectadores estão recebendo pelo servidor (usa a cota do TURN).`;
   }
-  if (s.error) toast(`A transmissão parou: ${friendly(s.error)}`);
+  if (s.error) toast(`A transmissão parou: ${friendly(s.error)}`, false, 12000);
   if (was !== streaming) renderPeople();
 }
 
@@ -348,7 +368,11 @@ function renderWatch(w: WatchStatus) {
     }
   }
   if (w.ended && w.ended !== "closed") {
-    toast(w.ended === "ended" ? "A transmissão terminou." : `Erro ao assistir: ${friendly(w.ended)}`);
+    if (w.ended === "ended") {
+      toast("A transmissão terminou.");
+    } else {
+      toast(`Erro ao assistir: ${friendly(w.ended)}`, false, 12000);
+    }
   }
   if (before !== watchingId) renderPeople();
 }
@@ -480,9 +504,18 @@ function videoKbps(res: string, fps: string, codec: "av1" | "h264") {
 
 function renderQualityHint() {
   const codec = activeCodec();
-  const mbps = (videoKbps(ui.resolution.value, ui.fps.value, codec) + 128) / 1000;
+  const perViewerMbps = (videoKbps(ui.resolution.value, ui.fps.value, codec) + 128) / 1000;
   const tip = ui.fps.value === "30" ? "bom para vídeos e filmes" : "melhor para jogos";
-  ui.qualityHint.textContent = `~${mbps.toFixed(1).replace(".", ",")} Mbps de upload por espectador · ${codec.toUpperCase()} · ${tip}`;
+  const peers = room?.peers.length ?? 0;
+  if (peers >= 2) {
+    const totalMbps = perViewerMbps * peers;
+    const totalText = totalMbps >= 45
+      ? `⚠ ~${totalMbps.toFixed(0)} Mbps de upload total (${peers} na sala)`
+      : `~${totalMbps.toFixed(0)} Mbps total (${peers} na sala)`;
+    ui.qualityHint.textContent = `~${perViewerMbps.toFixed(1).replace(".", ",")} Mbps/espectador · ${codec.toUpperCase()} · ${totalText}`;
+  } else {
+    ui.qualityHint.textContent = `~${perViewerMbps.toFixed(1).replace(".", ",")} Mbps de upload por espectador · ${codec.toUpperCase()} · ${tip}`;
+  }
 }
 function renderEncoderInfo() {
   if (!sysInfo) return;
@@ -691,6 +724,7 @@ ui.installUpdate.onclick = async () => {
         ui.updateSubtitle.textContent = "Instalando… o app será reiniciado.";
       }
     });
+    await invoke("leave_room").catch(() => {});
     await relaunch();
   } catch (e) {
     ui.installUpdate.disabled = false;
@@ -729,23 +763,22 @@ ui.toggleRollback.onclick = async () => {
   const opening = ui.rollbackBox.hidden;
   ui.rollbackBox.hidden = !opening;
   if (!opening) return;
-  ui.rollbackVersion.innerHTML = `<option value="">Carregando versões…</option>`;
+  ui.rollbackVersion.disabled = false;
+  ui.rollbackVersion.replaceChildren(option("", "Carregando versões…"));
   ui.installRollback.disabled = true;
   ui.rollbackStatus.textContent = "Consultando versões anteriores no GitHub…";
   try {
     const releases = await invoke<ReleaseOption[]>("list_previous_releases");
     if (!releases.length) {
-      ui.rollbackVersion.innerHTML = `<option value="">Nenhuma versão anterior encontrada</option>`;
+      ui.rollbackVersion.replaceChildren(option("", "Nenhuma versão anterior encontrada"));
       ui.rollbackStatus.textContent = "Nenhuma versão anterior compatível disponível.";
       return;
     }
-    ui.rollbackVersion.innerHTML = releases
-      .map((r) => `<option value="${r.tag}">v${r.version}</option>`)
-      .join("");
+    ui.rollbackVersion.replaceChildren(...releases.map((r) => option(r.tag, `v${r.version}`)));
     ui.installRollback.disabled = false;
     ui.rollbackStatus.textContent = "Baixa e valida a assinatura oficial do GitHub antes de instalar.";
   } catch (e) {
-    ui.rollbackVersion.innerHTML = `<option value="">Erro ao carregar</option>`;
+    ui.rollbackVersion.replaceChildren(option("", "Erro ao carregar"));
     ui.rollbackStatus.textContent = friendly(e);
   }
 };
@@ -766,7 +799,9 @@ ui.installRollback.onclick = async () => {
 };
 
 void listen<{ stage: string; pct: number | null }>("rollback-progress", (e) => {
-  if (e.payload.pct !== null) {
+  if (e.payload.stage === "installing") {
+    ui.rollbackStatus.textContent = "Instalando versão anterior… o app será reiniciado.";
+  } else if (e.payload.pct !== null) {
     ui.rollbackStatus.textContent = `Baixando versão anterior… ${e.payload.pct}%`;
   }
 });
@@ -782,6 +817,12 @@ async function openSettings() {
   await ready;
   ui.settingsError.hidden = true;
   ui.settingsOk.hidden = true;
+  ui.rollbackBox.hidden = true;
+  ui.installRollback.disabled = false;
+  ui.rollbackVersion.disabled = false;
+  ui.rollbackVersion.replaceChildren();
+  ui.rollbackStatus.textContent = "Baixa e valida a assinatura oficial do GitHub antes de instalar.";
+  ui.autoCompensate.checked = settings.autoCompensate;
   ui.serverUrl.value = settings.serverUrl;
   ui.serverKey.value = settings.serverKey;
   ui.shortcutMute.value = settings.shortcutMute;
@@ -796,7 +837,7 @@ async function openSettings() {
   const codecRadio = document.querySelector<HTMLInputElement>(`input[name="video-codec"][value="${codec}"]`);
   if (codecRadio) codecRadio.checked = true;
   ui.codecHelp.textContent = sysInfo?.av1Encoder
-    ? `Neste PC: ${sysInfo.av1Encoder} disponível. Use H.264 se algum amigo estiver numa versão antiga do app.`
+    ? `Neste PC: ${sysInfo.av1Encoder} disponível. No modo Automático, espectadores sem AV1 recebem H.264 automaticamente.`
     : "Neste PC não há codificador AV1 por hardware; o modo Automático usará H.264.";
   void loadAudioSources();
   void loadTurnUsage();
@@ -900,6 +941,7 @@ ui.settingsForm.addEventListener("submit", (e) => {
   ui.settingsError.hidden = true;
   const next: Settings = {
     ...settings,
+    autoCompensate: ui.autoCompensate.checked,
     serverUrl: url,
     serverKey: ui.serverKey.value.trim(),
     shortcutMute: ui.shortcutMute.value.trim(),

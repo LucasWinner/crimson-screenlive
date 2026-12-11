@@ -20,10 +20,10 @@ mod imp {
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetCapture, VK_LBUTTON};
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, GetCursorPos, GetForegroundWindow, GetWindowRect, IsChild,
-        IsWindowVisible, KillTimer, PostMessageW, RegisterClassW, SetTimer, SetWindowPos,
-        WindowFromPoint, CS_HREDRAW, CS_VREDRAW, HWND_TOP, MA_NOACTIVATE, SWP_NOACTIVATE,
-        WM_APP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY, WM_TIMER, WNDCLASSW, WS_CHILD,
-        WS_CLIPSIBLINGS, WS_VISIBLE,
+        IsWindowVisible, KillTimer, PostMessageW, RegisterClassW, SetForegroundWindow, SetTimer,
+        SetWindowPos, WindowFromPoint, CS_HREDRAW, CS_VREDRAW, HWND_TOP, MA_NOACTIVATE,
+        SWP_NOACTIVATE, WM_APP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY, WM_SETFOCUS,
+        WM_TIMER, WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS, WS_VISIBLE,
     };
 
     use super::BAR_HEIGHT_LOGICAL;
@@ -184,9 +184,21 @@ mod imp {
                 let inner = registry().lock().unwrap().get(&(hwnd.0 as usize)).cloned();
                 if let Some(inner) = inner {
                     let parent = HWND(inner.parent_hwnd as *mut core::ffi::c_void);
-                    if GetForegroundWindow() == parent {
-                        return LRESULT(MA_NOACTIVATE as isize);
+                    if GetForegroundWindow() != parent {
+                        let _ = SetForegroundWindow(parent);
                     }
+                    // Keep keyboard focus on the parent WebView2 so shortcuts
+                    // (F11, Alt+Enter, Esc, M) keep working after clicking video.
+                    return LRESULT(MA_NOACTIVATE as isize);
+                }
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            WM_SETFOCUS => {
+                let inner = registry().lock().unwrap().get(&(hwnd.0 as usize)).cloned();
+                if let Some(inner) = inner {
+                    let parent = HWND(inner.parent_hwnd as *mut core::ffi::c_void);
+                    let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(parent));
+                    return LRESULT(0);
                 }
                 DefWindowProcW(hwnd, msg, wp, lp)
             }

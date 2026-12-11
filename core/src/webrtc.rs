@@ -102,6 +102,14 @@ pub fn add_ice(webrtc: &gst::Element, mline: u32, candidate: &str) {
     webrtc.emit_by_name::<()>("add-ice-candidate", &[&mline, &candidate]);
 }
 
+/// Enables RTP NACK/retransmission on a webrtcbin transceiver when supported by
+/// the local GStreamer version.
+pub fn enable_nack(transceiver: &gst_webrtc::WebRTCRTPTransceiver) {
+    if transceiver.find_property("do-nack").is_some() {
+        transceiver.set_property("do-nack", true);
+    }
+}
+
 /// Synchronously fetches webrtcbin's stats (blocks briefly; call off the
 /// streaming threads).
 pub fn stats(webrtc: &gst::Element) -> Option<gst::Structure> {
@@ -298,10 +306,20 @@ mod tests {
         .unwrap();
         let ws = gst::ElementFactory::make("webrtcbin").build().unwrap();
         pipe_s.add_many([src.upcast_ref(), &enc, pay.upcast_ref(), &ws]).unwrap();
-        gst::Element::link_many([src.upcast_ref(), &enc, pay.upcast_ref(), &ws]).unwrap();
+        gst::Element::link_many([src.upcast_ref(), &enc, pay.upcast_ref()]).unwrap();
+        let ws_sink = ws.request_pad_simple("sink_%u").unwrap();
+        pay.static_pad("src").unwrap().link(&ws_sink).unwrap();
+        let tx_s = ws_sink.property::<gst_webrtc::WebRTCRTPTransceiver>("transceiver");
+        enable_nack(&tx_s);
 
         let pipe_r = gst::Pipeline::new();
         let wr = gst::ElementFactory::make("webrtcbin").build().unwrap();
+        wr.connect("on-new-transceiver", false, |v| {
+            if let Ok(t) = v[1].get::<gst_webrtc::WebRTCRTPTransceiver>() {
+                enable_nack(&t);
+            }
+            None
+        });
         pipe_r.add(&wr).unwrap();
 
         let wr_c = wr.clone();
@@ -356,6 +374,7 @@ mod tests {
 
         let offer_sdp = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(offer_sdp.contains("AV1/90000"), "SDP should offer AV1: {offer_sdp}");
+        assert!(offer_sdp.contains("nack"), "SDP should negotiate NACK: {offer_sdp}");
         let (tx2, rx2) = std::sync::mpsc::channel::<String>();
         accept_offer(&wr, &offer_sdp, move |sdp| {
             let _ = tx2.send(sdp);

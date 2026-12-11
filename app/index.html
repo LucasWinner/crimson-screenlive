@@ -111,7 +111,7 @@
                 <select id="resolution">
                   <option value="720">720p</option>
                   <option value="1080">1080p</option>
-                  <option value="1440">1440p (vídeos/filmes)</option>
+                  <option value="1440">1440p (máxima nitidez)</option>
                 </select>
               </label>
               <label class="field fps">
@@ -203,6 +203,15 @@
             <span>H.264 (máxima compatibilidade)</span>
           </label>
           <p id="codec-help" class="muted small"></p>
+        </fieldset>
+
+        <fieldset class="audio-settings">
+          <legend>Rede e estabilidade</legend>
+          <label class="radio"><input type="checkbox" id="auto-compensate" checked />
+            <span>Compensação automática de rede (recomendado)
+              <span class="muted small">Ajusta temporariamente só quem oscilar (720p) ou reduz o bitrate em gargalo geral.</span>
+            </span>
+          </label>
         </fieldset>
 
         <fieldset class="audio-settings">

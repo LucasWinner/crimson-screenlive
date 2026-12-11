@@ -95,9 +95,9 @@ window.addEventListener("keydown", async (e) => {
   } else if (e.key === "Escape") {
     const win = getCurrentWindow();
     if (await win.isFullscreen()) {
-      await win.setFullscreen(false);
+      await invoke("exit_fullscreen");
     }
-  } else if (e.key.toLowerCase() === "m") {
+  } else if (e.key.toLowerCase() === "m" && !e.ctrlKey && !e.altKey && !e.metaKey) {
     muted = !muted;
     pushVolume(true);
   }
