@@ -177,6 +177,26 @@ pub struct RoomView {
     peers: Vec<Peer>,
 }
 
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct ViewerDetail {
+    id: String,
+    name: String,
+    codec: String,
+    tier: String,
+    relayed: Option<bool>,
+    reduced_quality: bool,
+    send_kbps: u32,
+    bytes_sent: u64,
+    rtt_ms: Option<f64>,
+    jitter_ms: Option<f64>,
+    loss_pct: Option<f64>,
+    overruns_total: u64,
+    nack_count: Option<u64>,
+    waiting_keyframe: bool,
+    degraded: bool,
+}
+
 #[derive(Serialize, Clone, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct StreamStatus {
@@ -190,6 +210,18 @@ pub struct StreamStatus {
     bitrate_kbps: u32,
     target_bitrate_kbps: u32,
     compensated_viewers: usize,
+    width: u32,
+    height: u32,
+    target_fps: u32,
+    encoded_fps: f64,
+    uptime_secs: u64,
+    total_upload_kbps: u32,
+    total_bytes_sent: u64,
+    total_relay_bytes: u64,
+    total_overruns: u64,
+    active_tiers: Vec<String>,
+    auto_compensate: bool,
+    viewer_details: Vec<ViewerDetail>,
     rtt_ms: Option<f64>,
     loss_pct: Option<f64>,
     discord_started_late: bool,
@@ -211,6 +243,12 @@ pub struct WatchStatus {
     relayed: bool,
     rtt_ms: Option<f64>,
     loss_pct: Option<f64>,
+    download_kbps: u32,
+    jitter_ms: Option<f64>,
+    video_frames: u64,
+    audio_buffers: u64,
+    pli_count: u64,
+    bytes_received: u64,
     /// Why watching ended: "ended" (streamer stopped), "closed" (window closed), or an error.
     ended: Option<String>,
 }
@@ -457,6 +495,7 @@ pub async fn start_stream(
     .await
     .map_err(|e| format!("falha ao iniciar captura: {e}"))??;
 
+    let telem = streamer.telemetry();
     let status = StreamStatus {
         active: true,
         encoder: Some(streamer.encoder.label.to_string()),
@@ -467,6 +506,18 @@ pub async fn start_stream(
         bitrate_kbps: target_kbps,
         target_bitrate_kbps: target_kbps,
         compensated_viewers: 0,
+        width: telem.width,
+        height: telem.height,
+        target_fps: telem.target_fps,
+        encoded_fps: telem.encoded_fps,
+        uptime_secs: telem.uptime_secs,
+        total_upload_kbps: telem.total_upload_kbps,
+        total_bytes_sent: telem.total_bytes_sent,
+        total_relay_bytes: telem.total_relay_bytes,
+        total_overruns: telem.total_overruns,
+        active_tiers: telem.active_tiers,
+        auto_compensate: telem.auto_compensate,
+        viewer_details: Vec::new(),
         rtt_ms: None,
         loss_pct: None,
         discord_started_late: false,
@@ -649,6 +700,9 @@ pub fn get_watch_state(state: State<'_, AppState>) -> WatchStatus {
         width: stats.width,
         height: stats.height,
         codec: stats.codec,
+        video_frames: stats.video_frames,
+        audio_buffers: stats.audio_buffers,
+        pli_count: stats.pli_count,
         ..Default::default()
     }
 }
@@ -787,7 +841,7 @@ enum DiscordSync {
 async fn room_loop(app: AppHandle, shared: Shared, gen: u64, mut events: tokio::sync::mpsc::UnboundedReceiver<ServerMsg>) {
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let (mut last_frames, mut last_at) = (0u64, Instant::now());
+    let (mut last_frames, mut last_bytes, mut last_at) = (0u64, 0u64, Instant::now());
     let mut ticks = 0u64;
     loop {
         tokio::select! {
@@ -944,16 +998,22 @@ async fn room_loop(app: AppHandle, shared: Shared, gen: u64, mut events: tokio::
                             }
                         }
                     }
-                    let (discord_started_late, discord_excluded_live) = shared
+                    let (discord_started_late, discord_excluded_live, peer_names) = shared
                         .lock()
                         .unwrap()
                         .as_ref()
                         .filter(|r| r.generation == gen)
-                        .map(|r| (r.discord_started_late, r.discord_excluded_live))
-                        .unwrap_or((false, false));
+                        .map(|r| {
+                            let names: std::collections::HashMap<String, String> =
+                                r.peers.iter().map(|p| (p.id.clone(), p.name.clone())).collect();
+                            (r.discord_started_late, r.discord_excluded_live, names)
+                        })
+                        .unwrap_or_default();
 
                     let s_tick = s.clone();
-                    if let Ok(viewers) = tauri::async_runtime::spawn_blocking(move || s_tick.tick()).await {
+                    if let Ok((viewers, telem)) =
+                        tauri::async_runtime::spawn_blocking(move || (s_tick.tick(), s_tick.telemetry())).await
+                    {
                         if ticks.is_multiple_of(15) {
                             s.report_relay_usage();
                         }
@@ -963,16 +1023,53 @@ async fn room_loop(app: AppHandle, shared: Shared, gen: u64, mut events: tokio::
                             viewers.iter().filter(|v| v.codec == encoder::VideoCodec::Av1).count();
                         let h264_viewers =
                             viewers.iter().filter(|v| v.codec == encoder::VideoCodec::H264).count();
+                        let relayed = viewers.iter().filter(|v| v.relayed == Some(true)).count();
+                        let compensated_viewers = viewers.iter().filter(|v| v.reduced_quality).count();
+                        let viewer_details = viewers
+                            .iter()
+                            .map(|v| ViewerDetail {
+                                id: v.id.clone(),
+                                name: peer_names.get(&v.id).cloned().unwrap_or_else(|| v.id.clone()),
+                                codec: match v.codec {
+                                    encoder::VideoCodec::Av1 => "AV1".into(),
+                                    encoder::VideoCodec::H264 => "H.264".into(),
+                                },
+                                tier: v.tier.clone(),
+                                relayed: v.relayed,
+                                reduced_quality: v.reduced_quality,
+                                send_kbps: v.send_kbps,
+                                bytes_sent: v.bytes_sent,
+                                rtt_ms: v.rtt_ms,
+                                jitter_ms: v.jitter_ms,
+                                loss_pct: v.loss_pct,
+                                overruns_total: v.overruns_total,
+                                nack_count: v.nack_count,
+                                waiting_keyframe: v.waiting_keyframe,
+                                degraded: v.degraded,
+                            })
+                            .collect();
                         let _ = app.emit("stream-status", StreamStatus {
                             active: true,
                             encoder: Some(s.encoder.label.to_string()),
                             viewers: viewers.len(),
                             av1_viewers,
                             h264_viewers,
-                            relayed: viewers.iter().filter(|v| v.relayed == Some(true)).count(),
+                            relayed,
                             bitrate_kbps: s.current_bitrate_kbps(),
                             target_bitrate_kbps: s.target_bitrate_kbps(),
-                            compensated_viewers: viewers.iter().filter(|v| v.reduced_quality).count(),
+                            compensated_viewers,
+                            width: telem.width,
+                            height: telem.height,
+                            target_fps: telem.target_fps,
+                            encoded_fps: telem.encoded_fps,
+                            uptime_secs: telem.uptime_secs,
+                            total_upload_kbps: telem.total_upload_kbps,
+                            total_bytes_sent: telem.total_bytes_sent,
+                            total_relay_bytes: telem.total_relay_bytes,
+                            total_overruns: telem.total_overruns,
+                            active_tiers: telem.active_tiers,
+                            auto_compensate: telem.auto_compensate,
+                            viewer_details,
                             rtt_ms,
                             loss_pct,
                             discord_started_late,
@@ -992,13 +1089,18 @@ async fn room_loop(app: AppHandle, shared: Shared, gen: u64, mut events: tokio::
                         } else {
                             0.0
                         };
-                        (last_frames, last_at) = (frames, Instant::now());
                         let v_stats = v.clone();
-                        let (relayed, link) = tauri::async_runtime::spawn_blocking(move || {
-                            (v_stats.is_relayed() == Some(true), v_stats.link_stats())
+                        let (relayed, link, bytes_received) = tauri::async_runtime::spawn_blocking(move || {
+                            (v_stats.is_relayed() == Some(true), v_stats.link_stats(), v_stats.bytes_received())
                         })
                         .await
-                        .unwrap_or((false, Default::default()));
+                        .unwrap_or((false, Default::default(), 0));
+                        let download_kbps = if elapsed >= 0.05 && bytes_received >= last_bytes && last_bytes > 0 {
+                            (((bytes_received - last_bytes) as f64 * 8.0) / elapsed / 1000.0).round() as u32
+                        } else {
+                            0
+                        };
+                        (last_frames, last_bytes, last_at) = (frames, bytes_received, Instant::now());
                         let _ = app.emit("watch-status", WatchStatus {
                             active: true,
                             streamer_id: Some(v.streamer().id.clone()),
@@ -1010,10 +1112,16 @@ async fn room_loop(app: AppHandle, shared: Shared, gen: u64, mut events: tokio::
                             relayed,
                             rtt_ms: link.rtt_ms,
                             loss_pct: link.loss_pct,
+                            download_kbps,
+                            jitter_ms: link.jitter_ms,
+                            video_frames: stats.video_frames,
+                            audio_buffers: stats.audio_buffers,
+                            pli_count: stats.pli_count,
+                            bytes_received,
                             ended: None,
                         });
                     }
-                    None => (last_frames, last_at) = (0, Instant::now()),
+                    None => (last_frames, last_bytes, last_at) = (0, 0, Instant::now()),
                 }
             }
         }

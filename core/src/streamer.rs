@@ -114,6 +114,15 @@ impl Tier {
             VideoCodec::H264 => Self::LowH264,
         }
     }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::High => "high",
+            Self::CompatH264 => "compat_h264",
+            Self::LowAv1 => "low_av1",
+            Self::LowH264 => "low_h264",
+        }
+    }
 }
 
 struct VideoTier {
@@ -139,6 +148,8 @@ struct PeerConn {
     codec: VideoCodec,
     relayed: Option<bool>,
     last_bytes: u64,
+    last_stats_at: Instant,
+    send_kbps: u32,
     bad_streak: u32,
     good_streak: u32,
     rtt_baseline_ms: Option<f64>,
@@ -147,6 +158,7 @@ struct PeerConn {
     wait_keyframe: Arc<AtomicBool>,
     wait_kf_since: Arc<Mutex<Option<Instant>>>,
     overruns: Arc<AtomicU32>,
+    total_overruns: u64,
     current_encoder: Arc<Mutex<gst::Element>>,
 }
 
@@ -155,6 +167,11 @@ struct Inner {
     raw_tee: gst::Element,
     high: VideoTier,
     first_frame_encoded: Arc<AtomicBool>,
+    encoded_frames: Arc<AtomicU64>,
+    started_at: Mutex<Option<Instant>>,
+    last_tick_at: Mutex<Instant>,
+    last_encoded_frames: AtomicU64,
+    encoded_fps: Mutex<f64>,
     compat_h264: Mutex<Option<VideoTier>>,
     low_av1: Mutex<Option<VideoTier>>,
     low_h264: Mutex<Option<VideoTier>>,
@@ -167,11 +184,16 @@ struct Inner {
     ice: Mutex<Vec<IceServer>>,
     source: VideoSource,
     spec: EncoderSpec,
+    width: u32,
     height: u32,
     fps: u32,
     relay_saver: AtomicBool,
     per_viewer_compensation: bool,
     relay_bytes: AtomicU64,
+    total_bytes_sent: AtomicU64,
+    total_relay_bytes: AtomicU64,
+    total_overruns: AtomicU64,
+    total_upload_kbps: AtomicU32,
     next_peer_seq: AtomicU64,
     target_bitrate_kbps: u32,
     current_bitrate_kbps: AtomicU32,
@@ -206,6 +228,30 @@ pub struct ViewerInfo {
     pub codec: VideoCodec,
     pub rtt_ms: Option<f64>,
     pub loss_pct: Option<f64>,
+    pub tier: String,
+    pub jitter_ms: Option<f64>,
+    pub send_kbps: u32,
+    pub bytes_sent: u64,
+    pub overruns_total: u64,
+    pub nack_count: Option<u64>,
+    pub waiting_keyframe: bool,
+    pub degraded: bool,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamTelemetry {
+    pub width: u32,
+    pub height: u32,
+    pub target_fps: u32,
+    pub encoded_fps: f64,
+    pub uptime_secs: u64,
+    pub total_upload_kbps: u32,
+    pub total_bytes_sent: u64,
+    pub total_relay_bytes: u64,
+    pub total_overruns: u64,
+    pub active_tiers: Vec<String>,
+    pub auto_compensate: bool,
 }
 
 pub struct Streamer {
@@ -371,11 +417,14 @@ impl Streamer {
         };
 
         let first_frame_encoded = Arc::new(AtomicBool::new(false));
+        let encoded_frames = Arc::new(AtomicU64::new(0));
         if let Some(enc_src) = high.encoder.static_pad("src") {
             let flag = first_frame_encoded.clone();
+            let frames = encoded_frames.clone();
             enc_src.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
                 flag.store(true, Ordering::Release);
-                gst::PadProbeReturn::Remove
+                frames.fetch_add(1, Ordering::Relaxed);
+                gst::PadProbeReturn::Ok
             });
         }
 
@@ -387,6 +436,11 @@ impl Streamer {
                 raw_tee,
                 high,
                 first_frame_encoded,
+                encoded_frames,
+                started_at: Mutex::new(None),
+                last_tick_at: Mutex::new(Instant::now()),
+                last_encoded_frames: AtomicU64::new(0),
+                encoded_fps: Mutex::new(0.0),
                 compat_h264: Mutex::default(),
                 low_av1: Mutex::default(),
                 low_h264: Mutex::default(),
@@ -399,11 +453,16 @@ impl Streamer {
                 ice: Mutex::new(ice),
                 source: cfg.video.clone(),
                 spec,
+                width: cfg.format.width,
                 height: cfg.format.height,
                 fps: cfg.format.fps,
                 relay_saver: AtomicBool::new(relay_saver),
                 per_viewer_compensation: cfg.per_viewer_compensation,
                 relay_bytes: AtomicU64::new(0),
+                total_bytes_sent: AtomicU64::new(0),
+                total_relay_bytes: AtomicU64::new(0),
+                total_overruns: AtomicU64::new(0),
+                total_upload_kbps: AtomicU32::new(0),
                 next_peer_seq: AtomicU64::new(1),
                 target_bitrate_kbps: cfg.bitrate_kbps,
                 current_bitrate_kbps: AtomicU32::new(cfg.bitrate_kbps),
@@ -504,6 +563,7 @@ impl Streamer {
 
     pub fn start(&self) -> Result<()> {
         self.inner.pipeline.set_state(gst::State::Playing).context("could not start capture pipeline")?;
+        *self.inner.started_at.lock().unwrap() = Some(Instant::now());
         self.inner.send_sig(ClientMsg::Stream { streaming: true });
         Ok(())
     }
@@ -512,6 +572,7 @@ impl Streamer {
     /// or an immediate bus error (e.g. NVENC `Failed to open session` on hybrid GPUs).
     pub fn start_and_verify(&self, timeout: std::time::Duration) -> Result<()> {
         self.inner.pipeline.set_state(gst::State::Playing).context("could not start capture pipeline")?;
+        *self.inner.started_at.lock().unwrap() = Some(Instant::now());
         let bus = self.inner.pipeline.bus().context("missing pipeline bus")?;
         let deadline = std::time::Instant::now() + timeout;
         loop {
@@ -632,11 +693,22 @@ impl Streamer {
         let snapshot: Vec<(String, gst::Element)> =
             self.inner.peers.lock().unwrap().iter().map(|(id, p)| (id.clone(), p.webrtc.clone())).collect();
         let now = Instant::now();
+        {
+            let mut last_at = self.inner.last_tick_at.lock().unwrap();
+            let dt = now.saturating_duration_since(*last_at).as_secs_f64();
+            if dt >= 0.2 {
+                let total_enc = self.inner.encoded_frames.load(Ordering::Relaxed);
+                let prev_enc = self.inner.last_encoded_frames.swap(total_enc, Ordering::Relaxed);
+                *self.inner.encoded_fps.lock().unwrap() = total_enc.saturating_sub(prev_enc) as f64 / dt;
+                *last_at = now;
+            }
+        }
         let mut out = Vec::new();
         let mut losses = Vec::new();
-        let mut evals: Vec<(String, PeerEvalInput, webrtc::LinkStats)> = Vec::with_capacity(snapshot.len());
+        let mut evals: Vec<(String, webrtc::LinkStats, bool)> = Vec::with_capacity(snapshot.len());
         let mut degraded_count = 0usize;
         let mut total_overruns = 0u32;
+        let mut sum_send_kbps = 0u32;
 
         for (id, w) in snapshot {
             let stats = webrtc::stats(&w);
@@ -654,11 +726,24 @@ impl Streamer {
                     log::info!("viewer {id}: {}", if relayed == Some(true) { "via TURN relay" } else { "direct" });
                 }
                 p.relayed = relayed;
-                if relayed == Some(true) {
-                    self.inner.relay_bytes.fetch_add(bytes.saturating_sub(p.last_bytes), Ordering::Relaxed);
-                }
+                let delta_bytes = bytes.saturating_sub(p.last_bytes);
+                let dt_peer = now.saturating_duration_since(p.last_stats_at).as_secs_f64();
+                p.send_kbps = if dt_peer > 0.05 {
+                    ((delta_bytes as f64 * 8.0) / (dt_peer * 1000.0)).round() as u32
+                } else {
+                    0
+                };
+                p.last_stats_at = now;
                 p.last_bytes = bytes;
+                sum_send_kbps = sum_send_kbps.saturating_add(p.send_kbps);
+                self.inner.total_bytes_sent.fetch_add(delta_bytes, Ordering::Relaxed);
+                if relayed == Some(true) {
+                    self.inner.relay_bytes.fetch_add(delta_bytes, Ordering::Relaxed);
+                    self.inner.total_relay_bytes.fetch_add(delta_bytes, Ordering::Relaxed);
+                }
                 let ov = p.overruns.swap(0, Ordering::Relaxed);
+                p.total_overruns = p.total_overruns.saturating_add(ov as u64);
+                self.inner.total_overruns.fetch_add(ov as u64, Ordering::Relaxed);
                 let relay_to = (self.inner.relay_saver.load(Ordering::Relaxed)
                     && relayed == Some(true)
                     && !p.tier.is_low())
@@ -701,8 +786,9 @@ impl Streamer {
                 degraded_count += 1;
             }
             total_overruns = total_overruns.saturating_add(overruns);
-            evals.push((id, input, link));
+            evals.push((id, link, degraded));
         }
+        self.inner.total_upload_kbps.store(sum_send_kbps, Ordering::Relaxed);
 
         let total_peers = evals.len();
         let (widespread, global_healthy, metric_loss) =
@@ -790,7 +876,7 @@ impl Streamer {
             cleanup_idle_tiers(&self.inner, false);
         }
 
-        for (id, _, link) in evals {
+        for (id, link, degraded) in evals {
             let peers = self.inner.peers.lock().unwrap();
             if let Some(p) = peers.get(&id) {
                 out.push(ViewerInfo {
@@ -800,10 +886,45 @@ impl Streamer {
                     codec: p.codec,
                     rtt_ms: link.rtt_ms,
                     loss_pct: link.loss_pct,
+                    tier: p.tier.as_str().to_string(),
+                    jitter_ms: link.jitter_ms,
+                    send_kbps: p.send_kbps,
+                    bytes_sent: p.last_bytes,
+                    overruns_total: p.total_overruns,
+                    nack_count: link.nack_count,
+                    waiting_keyframe: p.wait_keyframe.load(Ordering::Relaxed),
+                    degraded,
                 });
             }
         }
         out
+    }
+
+    /// Snapshot of encoder, upload and compensation telemetry for the stream.
+    pub fn telemetry(&self) -> StreamTelemetry {
+        let mut active_tiers = vec![format!("Principal ({})", self.inner.high.spec.label)];
+        if let Some(compat) = self.inner.compat_h264.lock().unwrap().as_ref() {
+            active_tiers.push(format!("Compat H.264 ({})", compat.spec.label));
+        }
+        if self.inner.low_av1.lock().unwrap().is_some() {
+            active_tiers.push("Compensação AV1 720p".to_string());
+        }
+        if self.inner.low_h264.lock().unwrap().is_some() {
+            active_tiers.push("Compensação H.264 720p".to_string());
+        }
+        StreamTelemetry {
+            width: self.inner.width,
+            height: self.inner.height,
+            target_fps: self.inner.fps,
+            encoded_fps: *self.inner.encoded_fps.lock().unwrap(),
+            uptime_secs: self.inner.started_at.lock().unwrap().map_or(0, |t| t.elapsed().as_secs()),
+            total_upload_kbps: self.inner.total_upload_kbps.load(Ordering::Relaxed),
+            total_bytes_sent: self.inner.total_bytes_sent.load(Ordering::Relaxed),
+            total_relay_bytes: self.inner.total_relay_bytes.load(Ordering::Relaxed),
+            total_overruns: self.inner.total_overruns.load(Ordering::Relaxed),
+            active_tiers,
+            auto_compensate: self.inner.auto_bitrate || self.inner.per_viewer_compensation,
+        }
     }
 
     /// Bytes pushed through TURN since the last call.
@@ -1385,6 +1506,7 @@ fn add_peer(inner: &Arc<Inner>, id: &str, codecs: &[String]) -> Result<()> {
         }
     };
 
+    let now = Instant::now();
     inner.peers.lock().unwrap().insert(
         id.to_owned(),
         PeerConn {
@@ -1396,14 +1518,17 @@ fn add_peer(inner: &Arc<Inner>, id: &str, codecs: &[String]) -> Result<()> {
             codec,
             relayed: None,
             last_bytes: 0,
+            last_stats_at: now,
+            send_kbps: 0,
             bad_streak: 0,
             good_streak: 0,
             rtt_baseline_ms: None,
-            connected_at: Instant::now(),
+            connected_at: now,
             last_tier_change: None,
             wait_keyframe,
             wait_kf_since,
             overruns,
+            total_overruns: 0,
             current_encoder,
         },
     );
@@ -1757,6 +1882,10 @@ mod tests {
         }
         let info = s.tick();
         assert_eq!(info.len(), 6);
+        let tel = s.telemetry();
+        assert_eq!((tel.width, tel.height, tel.target_fps), (640, 360, 30));
+        assert!(!tel.active_tiers.is_empty());
+        assert!(tel.auto_compensate);
         s.stop();
     }
 }

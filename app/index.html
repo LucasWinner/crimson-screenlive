@@ -78,6 +78,7 @@
               <div>Assistindo <b id="watch-name"></b></div>
               <div class="muted small" id="watch-stats">Conectando…</div>
             </div>
+            <button type="button" id="open-watch-stats" class="btn ghost small">Estatísticas</button>
             <button id="fullscreen" class="btn ghost small" title="Tela cheia">Tela cheia</button>
             <button id="stop-watch" class="btn ghost small">Parar</button>
           </div>
@@ -145,7 +146,8 @@
           </div>
           <div id="stream-live" class="live-info" hidden>
             <span class="badge live">AO VIVO</span>
-            <span id="stream-stats"></span>
+            <span id="stream-stats" class="grow"></span>
+            <button type="button" id="open-stream-stats" class="btn ghost small">Estatísticas</button>
           </div>
           <div id="stream-relay" class="relay-note" hidden>
             <span class="badge relay">VIA SERVIDOR</span>
@@ -273,6 +275,117 @@
           <button class="btn primary" value="save" id="save-settings">Salvar</button>
         </div>
       </form>
+    </dialog>
+
+    <dialog id="stats-dialog" class="stats-dialog">
+      <div class="stats-wrap">
+        <div class="row-between stats-head">
+          <div class="row-inline">
+            <h2>Estatísticas em tempo real</h2>
+            <span id="stats-mode-badge" class="badge live">AO VIVO</span>
+          </div>
+          <div class="row-inline">
+            <button type="button" id="copy-stats" class="btn ghost small">Copiar diagnóstico</button>
+            <button type="button" id="close-stats" class="btn small">Fechar</button>
+          </div>
+        </div>
+
+        <section id="stats-stream-section" class="stats-section" hidden>
+          <div class="stats-kpis">
+            <div class="kpi">
+              <div class="kpi-label">Vídeo &amp; FPS</div>
+              <div id="st-video" class="kpi-val">—</div>
+              <div id="st-fps-sub" class="kpi-sub">—</div>
+            </div>
+            <div class="kpi">
+              <div class="kpi-label">Bitrate do Encoder</div>
+              <div id="st-encoder-rate" class="kpi-val">—</div>
+              <div id="st-encoder-sub" class="kpi-sub">—</div>
+            </div>
+            <div class="kpi">
+              <div class="kpi-label">Upload Total Real</div>
+              <div id="st-upload" class="kpi-val">—</div>
+              <div id="st-upload-sub" class="kpi-sub">—</div>
+            </div>
+            <div class="kpi">
+              <div class="kpi-label">Tempo no Ar &amp; Saúde</div>
+              <div id="st-uptime" class="kpi-val">00:00:00</div>
+              <div id="st-health-sub" class="kpi-sub">—</div>
+            </div>
+          </div>
+
+          <div class="tier-row">
+            <span class="muted small">Tiers ativos:</span>
+            <div id="st-tiers" class="tier-pills"></div>
+          </div>
+
+          <div class="spark-card">
+            <div class="row-between">
+              <div class="spark-legend">
+                <span class="leg-item"><i class="leg-dot leg-a"></i>Upload Real (Mbps)</span>
+                <span class="leg-item"><i class="leg-dot leg-b"></i>FPS Codificado</span>
+              </div>
+              <span id="st-stream-spark-meta" class="muted small">—</span>
+            </div>
+            <svg id="st-stream-spark" class="spark-svg" viewBox="0 0 600 96" preserveAspectRatio="none"></svg>
+          </div>
+
+          <div class="stats-table-wrap">
+            <table class="stats-table">
+              <thead>
+                <tr>
+                  <th>Espectador</th>
+                  <th>Codec / Tier</th>
+                  <th>Rota</th>
+                  <th>Taxa</th>
+                  <th>RTT</th>
+                  <th>Jitter</th>
+                  <th>Perda</th>
+                  <th>Overruns / NACK</th>
+                  <th>Estado</th>
+                </tr>
+              </thead>
+              <tbody id="st-viewers-body"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section id="stats-watch-section" class="stats-section" hidden>
+          <div class="stats-kpis">
+            <div class="kpi">
+              <div class="kpi-label">Vídeo &amp; FPS</div>
+              <div id="wt-video" class="kpi-val">—</div>
+              <div id="wt-fps-sub" class="kpi-sub">—</div>
+            </div>
+            <div class="kpi">
+              <div class="kpi-label">Download Real</div>
+              <div id="wt-download" class="kpi-val">—</div>
+              <div id="wt-download-sub" class="kpi-sub">—</div>
+            </div>
+            <div class="kpi">
+              <div class="kpi-label">Rede</div>
+              <div id="wt-net" class="kpi-val">—</div>
+              <div id="wt-net-sub" class="kpi-sub">—</div>
+            </div>
+            <div class="kpi">
+              <div class="kpi-label">Decodificação</div>
+              <div id="wt-decode" class="kpi-val">—</div>
+              <div id="wt-decode-sub" class="kpi-sub">—</div>
+            </div>
+          </div>
+
+          <div class="spark-card">
+            <div class="row-between">
+              <div class="spark-legend">
+                <span class="leg-item"><i class="leg-dot leg-b"></i>FPS Recebido</span>
+                <span class="leg-item"><i class="leg-dot leg-a"></i>Download (Mbps)</span>
+              </div>
+              <span id="wt-watch-spark-meta" class="muted small">—</span>
+            </div>
+            <svg id="wt-watch-spark" class="spark-svg" viewBox="0 0 600 96" preserveAspectRatio="none"></svg>
+          </div>
+        </section>
+      </div>
     </dialog>
 
     <div id="toast" class="toast" role="status" hidden></div>

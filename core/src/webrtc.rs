@@ -151,22 +151,49 @@ pub fn bytes_sent(stats: &gst::Structure) -> u64 {
         .sum()
 }
 
+/// Total RTP payload+header bytes received on all incoming streams.
+pub fn bytes_received(stats: &gst::Structure) -> u64 {
+    stats
+        .iter()
+        .filter_map(|(_, v)| v.get::<gst::Structure>().ok())
+        .filter(|s| s.name() == "inbound-rtp")
+        .filter_map(|s| s.get::<u64>("bytes-received").ok())
+        .sum()
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct LinkStats {
     pub rtt_ms: Option<f64>,
     pub loss_pct: Option<f64>,
     pub jitter_ms: Option<f64>,
+    pub nack_count: Option<u64>,
+    pub packets_lost: Option<u64>,
 }
 
-/// Extracts connection health (RTT, packet loss %, jitter) from webrtcbin stats.
+fn read_u64(s: &gst::Structure, field: &str) -> Option<u64> {
+    s.get::<u64>(field)
+        .ok()
+        .or_else(|| s.get::<u32>(field).ok().map(u64::from))
+        .or_else(|| s.get::<i64>(field).ok().map(|v| v.max(0) as u64))
+        .or_else(|| s.get::<i32>(field).ok().map(|v| v.max(0) as u64))
+}
+
+/// Extracts connection health (RTT, packet loss %, jitter, NACK, packets lost) from webrtcbin stats.
 pub fn link_stats(stats: &gst::Structure) -> LinkStats {
     let mut rtt_ms: Option<f64> = None;
     let mut loss_pct: Option<f64> = None;
     let mut jitter_ms: Option<f64> = None;
+    let mut nack_count: Option<u64> = None;
+    let mut packets_lost: Option<u64> = None;
 
     for (_, v) in stats.iter() {
         let Ok(s) = v.get::<gst::Structure>() else { continue };
         match s.name().as_str() {
+            "outbound-rtp" => {
+                if let Some(n) = read_u64(&s, "nack-count") {
+                    nack_count = Some(nack_count.unwrap_or(0) + n);
+                }
+            }
             "remote-inbound-rtp" => {
                 if let Ok(rtt) = s.get::<f64>("round-trip-time") {
                     if rtt >= 0.0 {
@@ -186,6 +213,9 @@ pub fn link_stats(stats: &gst::Structure) -> LinkStats {
                         jitter_ms = Some(jitter_ms.map_or(ms, |cur| cur.max(ms)));
                     }
                 }
+                if let Some(lost) = read_u64(&s, "packets-lost") {
+                    packets_lost = Some(packets_lost.unwrap_or(0) + lost);
+                }
             }
             "inbound-rtp" => {
                 if let Ok(jit) = s.get::<f64>("jitter") {
@@ -194,11 +224,14 @@ pub fn link_stats(stats: &gst::Structure) -> LinkStats {
                         jitter_ms = Some(jitter_ms.map_or(ms, |cur| cur.max(ms)));
                     }
                 }
+                if let Some(lost) = read_u64(&s, "packets-lost") {
+                    packets_lost = Some(packets_lost.unwrap_or(0) + lost);
+                }
             }
             _ => {}
         }
     }
-    LinkStats { rtt_ms, loss_pct, jitter_ms }
+    LinkStats { rtt_ms, loss_pct, jitter_ms, nack_count, packets_lost }
 }
 
 /// Turns the first error/EOS on the bus into a Result; logs warnings.
@@ -252,6 +285,7 @@ mod tests {
         let direct = mk_stats("host", "srflx", 1000, 250);
         assert_eq!(is_relayed(&direct), Some(false));
         assert_eq!(bytes_sent(&direct), 1250);
+        assert_eq!(bytes_received(&direct), 999);
 
         let local_relay = mk_stats("relay", "host", 4000, 500);
         assert_eq!(is_relayed(&local_relay), Some(true));
@@ -263,17 +297,29 @@ mod tests {
         let empty = gst::Structure::new_empty("application/x-webrtc-stats");
         assert_eq!(is_relayed(&empty), None);
         assert_eq!(bytes_sent(&empty), 0);
+        assert_eq!(bytes_received(&empty), 0);
         assert_eq!(link_stats(&empty), LinkStats::default());
 
         let remote_in = gst::Structure::builder("remote-inbound-rtp")
             .field("round-trip-time", 0.042f64)
             .field("fraction-lost", 0.025f64)
             .field("jitter", 0.005f64)
+            .field("packets-lost", 3i32)
             .build();
-        let health = gst::Structure::builder("application/x-webrtc-stats").field("r", remote_in).build();
+        let out_nack = gst::Structure::builder("outbound-rtp").field("nack-count", 7u64).build();
+        let health = gst::Structure::builder("application/x-webrtc-stats")
+            .field("r", remote_in)
+            .field("o", out_nack)
+            .build();
         assert_eq!(
             link_stats(&health),
-            LinkStats { rtt_ms: Some(42.0), loss_pct: Some(2.5), jitter_ms: Some(5.0) }
+            LinkStats {
+                rtt_ms: Some(42.0),
+                loss_pct: Some(2.5),
+                jitter_ms: Some(5.0),
+                nack_count: Some(7),
+                packets_lost: Some(3),
+            }
         );
     }
 

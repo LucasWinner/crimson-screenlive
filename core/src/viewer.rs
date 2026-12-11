@@ -32,6 +32,7 @@ pub struct ViewStats {
     pub width: u32,
     pub height: u32,
     pub codec: Option<String>,
+    pub pli_count: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,6 +137,7 @@ pub struct Viewer {
     video_height: Arc<AtomicU32>,
     video_codec: Arc<Mutex<Option<String>>>,
     video_pad: Arc<Mutex<Option<gst::Pad>>>,
+    pli_count: Arc<AtomicU64>,
     stall_tracker: Mutex<StallTracker>,
     volume: Arc<Mutex<f64>>,
     muted: Arc<AtomicBool>,
@@ -212,6 +214,7 @@ impl Viewer {
         let video_height = Arc::new(AtomicU32::new(0));
         let video_codec: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let video_pad: Arc<Mutex<Option<gst::Pad>>> = Arc::new(Mutex::new(None));
+        let pli_count = Arc::new(AtomicU64::new(0));
         let volume = Arc::new(Mutex::new(1.0f64));
         let muted = Arc::new(AtomicBool::new(false));
         let volume_elem: Arc<Mutex<Option<gst::Element>>> = Arc::new(Mutex::new(None));
@@ -264,6 +267,7 @@ impl Viewer {
             video_height,
             video_codec,
             video_pad,
+            pli_count,
             stall_tracker: Mutex::new(StallTracker::new(Instant::now())),
             volume,
             muted,
@@ -293,7 +297,13 @@ impl Viewer {
             width: self.video_width.load(Ordering::Relaxed),
             height: self.video_height.load(Ordering::Relaxed),
             codec: self.video_codec.lock().unwrap().clone(),
+            pli_count: self.pli_count.load(Ordering::Relaxed),
         }
+    }
+
+    /// Total RTP bytes received across all incoming streams.
+    pub fn bytes_received(&self) -> u64 {
+        webrtc::stats(&self.webrtc).map(|s| webrtc::bytes_received(&s)).unwrap_or(0)
     }
 
     /// Sends an upstream force-keyunit event on the incoming webrtcbin video pad,
@@ -313,7 +323,10 @@ impl Viewer {
         let should_pli = self.stall_tracker.lock().unwrap().check(frames, Instant::now());
         if should_pli {
             log::warn!("viewer stall detected, requesting keyframe (PLI)");
-            return self.request_keyframe();
+            if self.request_keyframe() {
+                self.pli_count.fetch_add(1, Ordering::Relaxed);
+                return true;
+            }
         }
         false
     }
