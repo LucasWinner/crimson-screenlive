@@ -4,6 +4,7 @@
 mod player_win;
 mod room;
 mod settings;
+mod updater;
 
 use std::sync::Mutex;
 
@@ -166,9 +167,14 @@ fn main() {
         })
         .on_window_event(|window, event| match event {
             tauri::WindowEvent::CloseRequested { api, .. } => {
-                if window.label() == "main" && window.app_handle().state::<AppState>().is_media_active() {
-                    api.prevent_close();
-                    let _ = window.hide();
+                if window.label() == "main" {
+                    if window.app_handle().state::<AppState>().is_media_active() {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    } else {
+                        window.app_handle().state::<AppState>().shutdown();
+                        window.app_handle().exit(0);
+                    }
                 } else if window.label() == "player" {
                     api.prevent_close();
                     let _ = window.set_fullscreen(false);
@@ -217,7 +223,10 @@ fn main() {
             room::get_watch_state,
             room::get_watch_volume,
             room::toggle_fullscreen,
+            room::exit_fullscreen,
             room::set_watch_volume,
+            updater::list_previous_releases,
+            updater::install_release,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Crimson ScreenLive")

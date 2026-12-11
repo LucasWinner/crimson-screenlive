@@ -32,6 +32,7 @@ pub struct ViewStats {
     pub width: u32,
     pub height: u32,
     pub codec: Option<String>,
+    pub pli_count: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,12 +44,19 @@ pub enum ViewEnd {
 }
 
 /// Codecs this viewer can decode, ordered by preference.
+/// Only advertises AV1 when a hardware AV1 decoder is usable (unless
+/// `SCREENLIVE_ALLOW_SW_AV1=1` is set for tests) to avoid software-decode stalls.
 pub fn supported_codecs() -> Vec<String> {
+    const HW_AV1_DECODERS: &[&str] =
+        &["d3d12av1dec", "d3d11av1dec", "nvav1dec", "qsvav1dec", "vaav1dec"];
+    let usable = |f: &str| {
+        gst::ElementFactory::find(f).is_some() && gst::ElementFactory::make(f).build().is_ok()
+    };
+    let has_hw_av1 = HW_AV1_DECODERS.iter().any(|f| usable(f));
+    let allow_sw = std::env::var("SCREENLIVE_ALLOW_SW_AV1").is_ok_and(|v| v == "1") && usable("dav1ddec");
     let can_av1 = gst::ElementFactory::find("rtpav1depay").is_some()
         && gst::ElementFactory::find("av1parse").is_some()
-        && ["d3d11av1dec", "d3d12av1dec", "nvav1dec", "dav1ddec", "vaav1dec"]
-            .iter()
-            .any(|f| gst::ElementFactory::find(f).is_some());
+        && (has_hw_av1 || allow_sw);
     if can_av1 {
         vec!["av1".into(), "h264".into()]
     } else {
@@ -81,6 +89,41 @@ pub async fn find_streamer(
     }
 }
 
+struct StallTracker {
+    last_frames: u64,
+    last_progress: Instant,
+    last_pli: Option<Instant>,
+}
+
+impl StallTracker {
+    fn new(now: Instant) -> Self {
+        Self { last_frames: 0, last_progress: now, last_pli: None }
+    }
+
+    /// Returns true if a stall >= 2s was detected and the 3s PLI cooldown elapsed.
+    fn check(&mut self, frames: u64, now: Instant) -> bool {
+        if frames == 0 {
+            self.last_progress = now;
+            return false;
+        }
+        if frames > self.last_frames {
+            self.last_frames = frames;
+            self.last_progress = now;
+            return false;
+        }
+        let stalled = now.saturating_duration_since(self.last_progress) >= Duration::from_secs(2);
+        let cooled = self
+            .last_pli
+            .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(3));
+        if stalled && cooled {
+            self.last_pli = Some(now);
+            true
+        } else {
+            false
+        }
+    }
+}
+
 pub struct Viewer {
     pipeline: gst::Pipeline,
     webrtc: gst::Element,
@@ -93,6 +136,9 @@ pub struct Viewer {
     video_width: Arc<AtomicU32>,
     video_height: Arc<AtomicU32>,
     video_codec: Arc<Mutex<Option<String>>>,
+    video_pad: Arc<Mutex<Option<gst::Pad>>>,
+    pli_count: Arc<AtomicU64>,
+    stall_tracker: Mutex<StallTracker>,
     volume: Arc<Mutex<f64>>,
     muted: Arc<AtomicBool>,
     volume_elem: Arc<Mutex<Option<gst::Element>>>,
@@ -122,8 +168,14 @@ impl Viewer {
     ) -> Result<Self> {
         let pipeline = gst::Pipeline::with_name("viewer");
         let webrtc = webrtc::new_webrtcbin("recv", ice, &sig, &streamer.id)?;
-        // Jitter buffer: small enough to feel live, big enough to absorb Wi-Fi jitter.
-        webrtc.set_property("latency", 120u32);
+        // Jitter buffer: 180ms gives NACK/RTX enough headroom to recover lost packets cleanly.
+        webrtc.set_property("latency", 180u32);
+        webrtc.connect("on-new-transceiver", false, |values| {
+            if let Ok(t) = values[1].get::<gst_webrtc::WebRTCRTPTransceiver>() {
+                webrtc::enable_nack(&t);
+            }
+            None
+        });
         pipeline.add(&webrtc)?;
 
         let effective_hwnd = if headless { None } else { window_handle };
@@ -161,15 +213,18 @@ impl Viewer {
         let video_width = Arc::new(AtomicU32::new(0));
         let video_height = Arc::new(AtomicU32::new(0));
         let video_codec: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let video_pad: Arc<Mutex<Option<gst::Pad>>> = Arc::new(Mutex::new(None));
+        let pli_count = Arc::new(AtomicU64::new(0));
         let volume = Arc::new(Mutex::new(1.0f64));
         let muted = Arc::new(AtomicBool::new(false));
         let volume_elem: Arc<Mutex<Option<gst::Element>>> = Arc::new(Mutex::new(None));
-        let (vf, ab, vw, vh, vc, vol_val, mute_val, vol_el) = (
+        let (vf, ab, vw, vh, vc, vp, vol_val, mute_val, vol_el) = (
             video_frames.clone(),
             audio_buffers.clone(),
             video_width.clone(),
             video_height.clone(),
             video_codec.clone(),
+            video_pad.clone(),
             volume.clone(),
             muted.clone(),
             volume_elem.clone(),
@@ -190,6 +245,7 @@ impl Viewer {
                 vw.clone(),
                 vh.clone(),
                 vc.clone(),
+                vp.clone(),
                 vol_val.clone(),
                 mute_val.clone(),
                 vol_el.clone(),
@@ -210,6 +266,9 @@ impl Viewer {
             video_width,
             video_height,
             video_codec,
+            video_pad,
+            pli_count,
+            stall_tracker: Mutex::new(StallTracker::new(Instant::now())),
             volume,
             muted,
             volume_elem,
@@ -238,7 +297,38 @@ impl Viewer {
             width: self.video_width.load(Ordering::Relaxed),
             height: self.video_height.load(Ordering::Relaxed),
             codec: self.video_codec.lock().unwrap().clone(),
+            pli_count: self.pli_count.load(Ordering::Relaxed),
         }
+    }
+
+    /// Total RTP bytes received across all incoming streams.
+    pub fn bytes_received(&self) -> u64 {
+        webrtc::stats(&self.webrtc).map(|s| webrtc::bytes_received(&s)).unwrap_or(0)
+    }
+
+    /// Sends an upstream force-keyunit event on the incoming webrtcbin video pad,
+    /// triggering an RTCP PLI to the streamer.
+    pub fn request_keyframe(&self) -> bool {
+        let Some(pad) = self.video_pad.lock().unwrap().clone() else {
+            return false;
+        };
+        let event = gst_video::UpstreamForceKeyUnitEvent::builder().all_headers(true).build();
+        pad.send_event(event)
+    }
+
+    /// Checks whether video frame delivery has stalled for >= 2s and sends a
+    /// throttled PLI request (3s cooldown) to recover cleanly.
+    pub fn check_stall_and_recover(&self) -> bool {
+        let frames = self.video_frames.load(Ordering::Relaxed);
+        let should_pli = self.stall_tracker.lock().unwrap().check(frames, Instant::now());
+        if should_pli {
+            log::warn!("viewer stall detected, requesting keyframe (PLI)");
+            if self.request_keyframe() {
+                self.pli_count.fetch_add(1, Ordering::Relaxed);
+                return true;
+            }
+        }
+        false
     }
 
     /// Returns an async stream of pipeline bus messages while preserving any
@@ -449,6 +539,7 @@ fn update_resolution(caps: &gst::CapsRef, w: &AtomicU32, h: &AtomicU32) {
 }
 
 fn configure_video_sink(elem: &gst::Element, window_handle: Option<usize>) {
+    encoder::set_if(elem, "max-lateness", "50000000");
     if let Some(hwnd) = window_handle {
         encoder::set_if(elem, "error-on-closed", "false");
         encoder::set_if(elem, "fullscreen-on-alt-enter", "false");
@@ -476,19 +567,38 @@ fn on_incoming_stream(
     video_width: Arc<AtomicU32>,
     video_height: Arc<AtomicU32>,
     video_codec: Arc<Mutex<Option<String>>>,
+    video_pad: Arc<Mutex<Option<gst::Pad>>>,
     volume: Arc<Mutex<f64>>,
     muted: Arc<AtomicBool>,
     volume_elem: Arc<Mutex<Option<gst::Element>>>,
 ) -> Result<()> {
-    let incoming_codec = pad
-        .current_caps()
-        .and_then(|c| c.structure(0).and_then(|s| s.get::<String>("encoding-name").ok()))
+    let caps_struct = pad.current_caps().and_then(|c| c.structure(0).map(|s| s.to_owned()));
+    let is_video_rtp = caps_struct
+        .as_ref()
+        .and_then(|s| s.get::<String>("media").ok())
+        .is_some_and(|m| m.eq_ignore_ascii_case("video"));
+    if is_video_rtp {
+        *video_pad.lock().unwrap() = Some(pad.clone());
+    }
+    let incoming_codec = caps_struct
+        .as_ref()
+        .and_then(|s| s.get::<String>("encoding-name").ok())
         .map(|s| match s.to_ascii_uppercase().as_str() {
             "H264" => "H.264".to_string(),
             other => other.to_string(),
         });
     let decodebin = gst::ElementFactory::make("decodebin").build()?;
+    if let Ok(dbin) = decodebin.clone().downcast::<gst::Bin>() {
+        dbin.connect_deep_element_added(|_, _, elem| {
+            if elem.factory().is_some_and(|f| f.name() == "opusdec") {
+                encoder::set_if(elem, "plc", "true");
+                encoder::set_if(elem, "use-inband-fec", "true");
+            }
+        });
+    }
     let pipe_weak = pipeline.downgrade();
+    let webrtc_pad = pad.clone();
+    let video_pad_c = video_pad.clone();
     decodebin.connect_pad_added(move |_, dpad| {
         let Some(pipeline) = pipe_weak.upgrade() else { return };
         let caps = dpad.current_caps().or_else(|| Some(dpad.query_caps(None)));
@@ -498,11 +608,16 @@ fn on_incoming_stream(
             .map(|s| s.name().to_string())
             .unwrap_or_default();
         let (desc, counter, is_video) = if media.starts_with("video/") {
+            *video_pad_c.lock().unwrap() = Some(webrtc_pad.clone());
             if let Some(ref c) = incoming_codec {
                 *video_codec.lock().unwrap() = Some(c.clone());
             }
             let sink = if headless { "fakesink sync=false" } else { "autovideosink" };
-            (format!("queue max-size-buffers=3 ! {sink}"), video_frames.clone(), true)
+            (
+                format!("queue max-size-buffers=4 max-size-bytes=0 max-size-time=0 leaky=downstream ! {sink}"),
+                video_frames.clone(),
+                true,
+            )
         } else if media.starts_with("audio/") {
             let d = if headless {
                 "queue ! audioconvert ! audioresample ! fakesink sync=false".to_owned()
@@ -566,4 +681,42 @@ fn on_incoming_stream(
     decodebin.sync_state_with_parent()?;
     pad.link(&decodebin.static_pad("sink").unwrap())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn supported_codecs_excludes_sw_av1_by_default() {
+        gst::init().unwrap();
+        let hw_usable = ["d3d12av1dec", "d3d11av1dec", "nvav1dec", "qsvav1dec", "vaav1dec"]
+            .iter()
+            .any(|f| gst::ElementFactory::find(f).is_some() && gst::ElementFactory::make(f).build().is_ok());
+        let codecs = supported_codecs();
+        assert!(codecs.contains(&"h264".to_string()));
+        if !hw_usable && std::env::var("SCREENLIVE_ALLOW_SW_AV1").is_err() {
+            assert_eq!(codecs, vec!["h264".to_string()]);
+        }
+    }
+
+    #[test]
+    fn stall_tracker_triggers_pli_after_2s_with_3s_cooldown() {
+        let t0 = Instant::now();
+        let mut st = StallTracker::new(t0);
+        // No frames yet: never triggers stall.
+        assert!(!st.check(0, t0 + Duration::from_secs(5)));
+        // Frames advancing: updates progress.
+        assert!(!st.check(10, t0 + Duration::from_secs(6)));
+        assert!(!st.check(10, t0 + Duration::from_millis(7900)));
+        // Stalled >= 2s -> triggers PLI.
+        assert!(st.check(10, t0 + Duration::from_secs(8)));
+        // Within 3s cooldown -> suppressed.
+        assert!(!st.check(10, t0 + Duration::from_secs(10)));
+        // After 3s cooldown -> triggers again.
+        assert!(st.check(10, t0 + Duration::from_secs(11)));
+        // Resumes advancing -> resets stall timer.
+        assert!(!st.check(11, t0 + Duration::from_secs(12)));
+        assert!(!st.check(11, t0 + Duration::from_secs(13)));
+    }
 }

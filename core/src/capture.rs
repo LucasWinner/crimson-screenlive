@@ -209,6 +209,52 @@ fn prepare_linux_screencast(_src: &VideoSource, _enc: &EncoderSpec, _fmt: &Video
     anyhow::bail!("screen capture is not implemented on this OS; use --source test")
 }
 
+/// Fragment converting `raw_tee` frames from `from` encoder memory/format to
+/// `to` encoder memory/format (used when `CompatH264` falls back to CPU/System
+/// memory while `high` stays on D3D11 GPU memory).
+pub fn raw_conversion_fragment(src: &VideoSource, from: &EncoderSpec, to: &EncoderSpec) -> Option<String> {
+    let from_d3d11 = cfg!(windows) && !matches!(src, VideoSource::Test) && from.memory == Memory::D3D11;
+    let pix = pixel_format(to);
+    if from_d3d11 && to.memory == Memory::System {
+        Some(format!("d3d11download ! videoconvert ! capsfilter caps=\"video/x-raw,format={pix}\""))
+    } else if pixel_format(from) != pix {
+        Some(format!("videoconvert ! capsfilter caps=\"video/x-raw,format={pix}\""))
+    } else {
+        None
+    }
+}
+
+/// Fragment that rescales `from` encoder's raw frames on `raw_tee` to `(w, h)`
+/// and converts memory/pixel format as required by `to` (staying on GPU when
+/// both use D3D11, or scaling on GPU before `d3d11download` when `to` is CPU/System).
+pub fn downscale_from_fragment(
+    src: &VideoSource,
+    from: &EncoderSpec,
+    to: &EncoderSpec,
+    w: u32,
+    h: u32,
+) -> String {
+    let from_d3d11 = cfg!(windows) && !matches!(src, VideoSource::Test) && from.memory == Memory::D3D11;
+    let pix = pixel_format(to);
+    if from_d3d11 && to.memory == Memory::D3D11 {
+        format!(
+            "d3d11convert add-borders=true gamma-mode=remap primaries-mode=fast \
+             ! capsfilter caps=\"video/x-raw(memory:D3D11Memory),format=NV12,width={w},height={h}\""
+        )
+    } else if from_d3d11 {
+        format!(
+            "d3d11convert add-borders=true gamma-mode=remap primaries-mode=fast \
+             ! capsfilter caps=\"video/x-raw(memory:D3D11Memory),format=NV12,width={w},height={h}\" \
+             ! d3d11download ! videoconvert ! capsfilter caps=\"video/x-raw,format={pix}\""
+        )
+    } else {
+        format!(
+            "videoscale add-borders=true ! videoconvert \
+             ! capsfilter caps=\"video/x-raw,format={pix},width={w},height={h}\""
+        )
+    }
+}
+
 /// Fragment that rescales the raw output of [`video_fragment`] (same source and
 /// encoder) to a smaller size, staying in GPU memory when the source is.
 pub fn downscale_fragment(src: &VideoSource, enc: &EncoderSpec, w: u32, h: u32) -> String {
@@ -282,6 +328,21 @@ mod tests {
             gst::parse::bin_from_description(&v, true).unwrap_or_else(|e| panic!("{}: {e}: {v}", spec.factory));
             let w = video_fragment(&VideoSource::Window(1), &spec, &fmt()).unwrap();
             gst::parse::bin_from_description(&w, true).unwrap_or_else(|e| panic!("{}: {e}: {w}", spec.factory));
+        }
+        let d3d11_av1 = EncoderSpec {
+            factory: "amfav1enc",
+            label: "AMD AMF AV1",
+            codec: crate::encoder::VideoCodec::Av1,
+            hardware: true,
+            memory: Memory::D3D11,
+        };
+        let cpu_h264 = encoder::pick(Some("openh264enc")).unwrap();
+        let conv = raw_conversion_fragment(&VideoSource::MonitorIndex(0), &d3d11_av1, &cpu_h264);
+        if cfg!(windows) {
+            let frag = conv.expect("d3d11 -> system conversion fragment");
+            gst::parse::bin_from_description(&frag, true).unwrap_or_else(|e| panic!("{e}: {frag}"));
+            let ds = downscale_from_fragment(&VideoSource::MonitorIndex(0), &d3d11_av1, &cpu_h264, 1280, 720);
+            gst::parse::bin_from_description(&ds, true).unwrap_or_else(|e| panic!("{e}: {ds}"));
         }
     }
 }

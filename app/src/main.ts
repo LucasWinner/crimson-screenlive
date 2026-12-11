@@ -18,6 +18,23 @@ interface SystemInfo {
   h264Encoder: string | null;
   h264Hardware: boolean;
 }
+interface ViewerDetail {
+  id: string;
+  name: string;
+  codec: string;
+  tier: string;
+  relayed: boolean | null;
+  reducedQuality: boolean;
+  sendKbps: number;
+  bytesSent: number;
+  rttMs: number | null;
+  jitterMs: number | null;
+  lossPct: number | null;
+  overrunsTotal: number;
+  nackCount: number | null;
+  waitingKeyframe: boolean;
+  degraded: boolean;
+}
 interface StreamStatus {
   active: boolean;
   encoder: string | null;
@@ -26,6 +43,20 @@ interface StreamStatus {
   h264Viewers: number;
   relayed: number;
   bitrateKbps: number;
+  targetBitrateKbps: number;
+  compensatedViewers: number;
+  width: number;
+  height: number;
+  targetFps: number;
+  encodedFps: number;
+  uptimeSecs: number;
+  totalUploadKbps: number;
+  totalBytesSent: number;
+  totalRelayBytes: number;
+  totalOverruns: number;
+  activeTiers: string[];
+  autoCompensate: boolean;
+  viewerDetails: ViewerDetail[];
   rttMs: number | null;
   lossPct: number | null;
   discordStartedLate: boolean;
@@ -43,6 +74,12 @@ interface WatchStatus {
   relayed: boolean;
   rttMs: number | null;
   lossPct: number | null;
+  downloadKbps: number;
+  jitterMs: number | null;
+  videoFrames: number;
+  audioBuffers: number;
+  pliCount: number;
+  bytesReceived: number;
   ended: string | null;
 }
 interface Settings {
@@ -51,6 +88,8 @@ interface Settings {
   codec: "auto" | "av1" | "h264"; bitrateKbps: number | null;
   watchVolume: number; watchMuted: boolean;
   shortcutMute: string; shortcutStop: string;
+  skipVersion: string | null;
+  autoCompensate: boolean;
 }
 interface AppInfo { pid: number; exe: string; title: string }
 interface TurnUsageInfo { month: string; usedGb: number; capGb: number; turnCapped: boolean }
@@ -99,23 +138,59 @@ const ui = {
   streamForm: $("stream-form"),
   streamLive: $("stream-live"),
   streamStats: $("stream-stats"),
+  openStreamStats: $<HTMLButtonElement>("open-stream-stats"),
   toggleStream: $<HTMLButtonElement>("toggle-stream"),
   encoderInfo: $("encoder-info"),
   watching: $("watching"),
   watchName: $("watch-name"),
   watchStats: $("watch-stats"),
+  openWatchStats: $<HTMLButtonElement>("open-watch-stats"),
   stopWatch: $("stop-watch"),
+  statsDialog: $<HTMLDialogElement>("stats-dialog"),
+  statsModeBadge: $("stats-mode-badge"),
+  copyStats: $<HTMLButtonElement>("copy-stats"),
+  closeStats: $<HTMLButtonElement>("close-stats"),
+  statsStreamSection: $("stats-stream-section"),
+  statsWatchSection: $("stats-watch-section"),
+  stVideo: $("st-video"),
+  stFpsSub: $("st-fps-sub"),
+  stEncoderRate: $("st-encoder-rate"),
+  stEncoderSub: $("st-encoder-sub"),
+  stUpload: $("st-upload"),
+  stUploadSub: $("st-upload-sub"),
+  stUptime: $("st-uptime"),
+  stHealthSub: $("st-health-sub"),
+  stTiers: $("st-tiers"),
+  stStreamSpark: document.getElementById("st-stream-spark") as unknown as SVGSVGElement,
+  stStreamSparkMeta: $("st-stream-spark-meta"),
+  stViewersBody: $("st-viewers-body"),
+  wtVideo: $("wt-video"),
+  wtFpsSub: $("wt-fps-sub"),
+  wtDownload: $("wt-download"),
+  wtDownloadSub: $("wt-download-sub"),
+  wtNet: $("wt-net"),
+  wtNetSub: $("wt-net-sub"),
+  wtDecode: $("wt-decode"),
+  wtDecodeSub: $("wt-decode-sub"),
+  wtWatchSpark: document.getElementById("wt-watch-spark") as unknown as SVGSVGElement,
+  wtWatchSparkMeta: $("wt-watch-spark-meta"),
   updateBanner: $("update-banner"),
   updateTitle: $("update-title"),
   updateSubtitle: $("update-subtitle"),
   installUpdate: $<HTMLButtonElement>("install-update"),
   checkUpdate: $<HTMLButtonElement>("check-update"),
+  toggleRollback: $<HTMLButtonElement>("toggle-rollback"),
+  rollbackBox: $("rollback-box"),
+  rollbackVersion: $<HTMLSelectElement>("rollback-version"),
+  installRollback: $<HTMLButtonElement>("install-rollback"),
+  rollbackStatus: $("rollback-status"),
   appVersion: $("app-version"),
   settingsDialog: $<HTMLDialogElement>("settings"),
   settingsForm: document.querySelector<HTMLFormElement>("#settings form")!,
   settingsError: $("settings-error"),
   settingsOk: $("settings-ok"),
   openSettings: $("open-settings"),
+  autoCompensate: $<HTMLInputElement>("auto-compensate"),
   serverUrl: $<HTMLInputElement>("server-url"),
   serverKey: $<HTMLInputElement>("server-key"),
   toggleKey: $("toggle-key"),
@@ -145,6 +220,8 @@ let settings: Settings = {
   watchMuted: false,
   shortcutMute: "Ctrl+Shift+M",
   shortcutStop: "Ctrl+Shift+S",
+  skipVersion: null,
+  autoCompensate: true,
 };
 let sysInfo: SystemInfo | null = null;
 let pendingUpdate: Update | null = null;
@@ -152,16 +229,21 @@ let room: RoomView | null = null;
 let streaming = false;
 let watchingId: string | null = null;
 let busy = false;
+let lastStreamStatus: StreamStatus | null = null;
+let lastWatchStatus: WatchStatus | null = null;
+const streamHistory: { uploadMbps: number; fps: number }[] = [];
+const watchHistory: { fps: number; downloadMbps: number }[] = [];
+const MAX_HISTORY = 60;
 
 // ---- helpers
 
 let toastTimer: number | undefined;
-function toast(msg: string, ok = false) {
+function toast(msg: string, ok = false, durationMs = 4500) {
   ui.toast.textContent = msg;
   ui.toast.classList.toggle("ok", ok);
   ui.toast.hidden = false;
   clearTimeout(toastTimer);
-  toastTimer = window.setTimeout(() => (ui.toast.hidden = true), 4500);
+  toastTimer = window.setTimeout(() => (ui.toast.hidden = true), durationMs);
 }
 
 /** Turns backend errors into something a friend can understand. */
@@ -171,6 +253,8 @@ function friendly(e: unknown): string {
     return "Não foi possível conectar ao servidor. Verifique sua internet ou o endereço nas configurações.";
   if (/P2P connection failed/i.test(s))
     return "Não foi possível estabelecer conexão de vídeo com quem transmite (rede ou firewall bloqueou).";
+  if (/could not play incoming stream|not-negotiated|no decoder|av1dec|h264dec|decodebin/i.test(s))
+    return "Seu PC não conseguiu decodificar o vídeo recebido (codec ou driver de vídeo incompatível).";
   if (/invalid app key|chave de acesso/i.test(s))
     return "Chave de acesso inválida ou ausente para este servidor. Cole o convite csl1:... abaixo.";
   if (/room is full|409/i.test(s)) return "A sala está cheia.";
@@ -222,12 +306,29 @@ function showRoom(view: RoomView | null) {
       h264Viewers: 0,
       relayed: 0,
       bitrateKbps: 0,
+      targetBitrateKbps: 0,
+      compensatedViewers: 0,
+      width: 0,
+      height: 0,
+      targetFps: 0,
+      encodedFps: 0,
+      uptimeSecs: 0,
+      totalUploadKbps: 0,
+      totalBytesSent: 0,
+      totalRelayBytes: 0,
+      totalOverruns: 0,
+      activeTiers: [],
+      autoCompensate: settings.autoCompensate,
+      viewerDetails: [],
       rttMs: null,
       lossPct: null,
       discordStartedLate: false,
       discordExcludedLive: false,
       error: null,
     });
+    lastWatchStatus = null;
+    watchHistory.length = 0;
+    if (ui.statsDialog.open) ui.statsDialog.close();
     ui.watching.hidden = true;
     return;
   }
@@ -286,6 +387,7 @@ function renderPeople() {
     li.textContent = "Ninguém mais por aqui ainda. Mande o código para seus amigos!";
     ui.people.append(li);
   }
+  renderQualityHint();
 }
 
 function formatHealth(rttMs: number | null, lossPct: number | null): string {
@@ -295,9 +397,231 @@ function formatHealth(rttMs: number | null, lossPct: number | null): string {
   return parts.join(" · ");
 }
 
+function fmtMbpsVal(kbps: number): string {
+  return (kbps / 1000).toFixed(1).replace(".", ",");
+}
+
+function fmtBytes(bytes: number): string {
+  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(2).replace(".", ",")} GB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1).replace(".", ",")} MB`;
+}
+
+function fmtDuration(secs: number): string {
+  const h = Math.floor(secs / 3600);
+  const m = Math.floor((secs % 3600) / 60);
+  const s = secs % 60;
+  return [h, m, s].map((n) => String(n).padStart(2, "0")).join(":");
+}
+
+function tierLabel(tier: string): string {
+  if (tier === "high") return "Principal";
+  if (tier === "compat_h264") return "Compat H.264";
+  if (tier === "low_av1") return "Comp. AV1 720p";
+  if (tier === "low_h264") return "Comp. H.264 720p";
+  return tier;
+}
+
+function renderSparkline(
+  svg: SVGSVGElement,
+  seriesA: number[],
+  seriesB: number[],
+  maxAFloor: number,
+  maxBFloor: number,
+) {
+  const W = 600;
+  const H = 96;
+  const pad = 6;
+  const nodes: SVGElement[] = [];
+  const ns = "http://www.w3.org/2000/svg";
+
+  for (const frac of [0.25, 0.5, 0.75]) {
+    const line = document.createElementNS(ns, "line");
+    const y = (pad + (H - pad * 2) * frac).toFixed(1);
+    line.setAttribute("x1", "0");
+    line.setAttribute("x2", String(W));
+    line.setAttribute("y1", y);
+    line.setAttribute("y2", y);
+    line.setAttribute("stroke", "rgba(255,255,255,0.06)");
+    line.setAttribute("stroke-width", "1");
+    nodes.push(line);
+  }
+
+  const plot = (vals: number[], floor: number, stroke: string) => {
+    if (vals.length < 2) return;
+    const maxVal = Math.max(floor, ...vals, 0.001);
+    const pts = vals.map((v, i) => {
+      const x = (i / Math.max(1, MAX_HISTORY - 1)) * (W - pad * 2) + pad + ((MAX_HISTORY - vals.length) / Math.max(1, MAX_HISTORY - 1)) * (W - pad * 2);
+      const y = H - pad - Math.min(1, Math.max(0, v / maxVal)) * (H - pad * 2);
+      return `${x.toFixed(1)},${y.toFixed(1)}`;
+    });
+    const poly = document.createElementNS(ns, "polyline");
+    poly.setAttribute("fill", "none");
+    poly.setAttribute("stroke", stroke);
+    poly.setAttribute("stroke-width", "2");
+    poly.setAttribute("stroke-linejoin", "round");
+    poly.setAttribute("stroke-linecap", "round");
+    poly.setAttribute("points", pts.join(" "));
+    nodes.push(poly);
+  };
+
+  plot(seriesB, maxBFloor, "#3ecf8e");
+  plot(seriesA, maxAFloor, "#e8384f");
+  svg.replaceChildren(...nodes);
+}
+
+function summarizeSeries(vals: number[], unit: string, decimals = 1): string {
+  if (!vals.length) return `0 ${unit}`;
+  const min = Math.min(...vals);
+  const avg = vals.reduce((a, b) => a + b, 0) / vals.length;
+  const cur = vals[vals.length - 1];
+  const f = (n: number) => n.toFixed(decimals).replace(".", ",");
+  return `mín ${f(min)} / méd ${f(avg)} / atual ${f(cur)} ${unit}`;
+}
+
+function cell(text: string, cls?: string): HTMLTableCellElement {
+  const td = document.createElement("td");
+  if (cls) td.className = cls;
+  td.textContent = text;
+  return td;
+}
+
+function badgeCell(text: string, pillCls: string): HTMLTableCellElement {
+  const td = document.createElement("td");
+  const span = document.createElement("span");
+  span.className = `pill ${pillCls}`;
+  span.textContent = text;
+  td.append(span);
+  return td;
+}
+
+function renderStatsDialog() {
+  if (!ui.statsDialog.open) return;
+  const s = lastStreamStatus?.active ? lastStreamStatus : null;
+  const w = lastWatchStatus?.active ? lastWatchStatus : null;
+  ui.statsStreamSection.hidden = !s;
+  ui.statsWatchSection.hidden = !w;
+  if (!s && !w) {
+    ui.statsDialog.close();
+    return;
+  }
+  ui.statsModeBadge.textContent = s && w ? "AO VIVO + ASSISTINDO" : s ? "AO VIVO" : "ASSISTINDO";
+
+  if (s) {
+    const res = s.width > 0 && s.height > 0 ? `${s.width}×${s.height}` : "—";
+    const fpsNow = Math.round(s.encodedFps);
+    const ratio = s.targetFps > 0 ? fpsNow / s.targetFps : 1;
+    ui.stVideo.textContent = `${res} · ${fpsNow} / ${s.targetFps || "—"} fps`;
+    ui.stVideo.className = "kpi-val " + (ratio >= 0.92 ? "q-ok" : ratio >= 0.7 ? "q-warn" : "q-bad");
+    ui.stFpsSub.textContent = s.encoder ?? "Encoder ativo";
+
+    if (s.targetBitrateKbps > 0 && s.bitrateKbps > 0 && s.bitrateKbps < s.targetBitrateKbps) {
+      ui.stEncoderRate.textContent = `${fmtMbpsVal(s.bitrateKbps)} / ${fmtMbpsVal(s.targetBitrateKbps)} Mbps`;
+      ui.stEncoderRate.className = "kpi-val q-warn";
+      ui.stEncoderSub.textContent = "Balanceando";
+    } else {
+      ui.stEncoderRate.textContent = s.bitrateKbps > 0 ? `${fmtMbpsVal(s.bitrateKbps)} Mbps` : "—";
+      ui.stEncoderRate.className = "kpi-val";
+      ui.stEncoderSub.textContent = s.targetBitrateKbps > 0 ? `Alvo: ${fmtMbpsVal(s.targetBitrateKbps)} Mbps` : "Automático";
+    }
+
+    ui.stUpload.textContent = `${fmtMbpsVal(s.totalUploadKbps)} Mbps`;
+    ui.stUploadSub.textContent = `${fmtBytes(s.totalBytesSent)} enviados (${fmtBytes(s.totalRelayBytes)} via TURN)`;
+
+    ui.stUptime.textContent = fmtDuration(s.uptimeSecs);
+    ui.stHealthSub.textContent = `Overruns: ${s.totalOverruns} · Compensação: ${s.autoCompensate ? "Ativa" : "Off"}`;
+
+    const tiers = s.activeTiers.length ? s.activeTiers : s.encoder ? [s.encoder] : [];
+    ui.stTiers.replaceChildren(
+      ...tiers.map((t) => {
+        const pill = document.createElement("span");
+        pill.className = "tier-pill";
+        pill.textContent = t;
+        return pill;
+      }),
+    );
+
+    const upSeries = streamHistory.map((h) => h.uploadMbps);
+    const fpsSeries = streamHistory.map((h) => h.fps);
+    renderSparkline(ui.stStreamSpark, upSeries, fpsSeries, Math.max(5, (s.targetBitrateKbps || 15000) / 1000), s.targetFps || 60);
+    ui.stStreamSparkMeta.textContent = `${summarizeSeries(upSeries, "Mbps")} · ${summarizeSeries(fpsSeries, "fps", 0)}`;
+
+    if (!s.viewerDetails.length) {
+      const tr = document.createElement("tr");
+      const td = cell("Nenhum espectador conectado ainda.", "muted");
+      td.colSpan = 9;
+      tr.append(td);
+      ui.stViewersBody.replaceChildren(tr);
+    } else {
+      ui.stViewersBody.replaceChildren(
+        ...s.viewerDetails.map((v) => {
+          const tr = document.createElement("tr");
+          const lossCls = v.lossPct === null ? undefined : v.lossPct < 1 ? "q-ok" : v.lossPct <= 4 ? "q-warn" : "q-bad";
+          const routeCell =
+            v.relayed === null
+              ? badgeCell("Conectando", "pill-kf")
+              : v.relayed
+                ? badgeCell("TURN", "pill-turn")
+                : badgeCell("Direta", "pill-direct");
+          const stateCell = v.waitingKeyframe
+            ? badgeCell("Aguard. KF", "pill-kf")
+            : v.reducedQuality
+              ? badgeCell("720p Comp.", "pill-comp")
+              : v.degraded
+                ? badgeCell("Oscilando", "pill-warn")
+                : badgeCell("Saudável", "pill-ok");
+          tr.append(
+            cell(v.name),
+            cell(`${v.codec} · ${tierLabel(v.tier)}`),
+            routeCell,
+            cell(`${fmtMbpsVal(v.sendKbps)} Mbps`),
+            cell(v.rttMs !== null ? `${Math.round(v.rttMs)} ms` : "—"),
+            cell(v.jitterMs !== null ? `${v.jitterMs.toFixed(1).replace(".", ",")} ms` : "—"),
+            cell(v.lossPct !== null ? `${v.lossPct.toFixed(1).replace(".", ",")}%` : "—", lossCls),
+            cell(`${v.overrunsTotal} / ${v.nackCount ?? 0}`),
+            stateCell,
+          );
+          return tr;
+        }),
+      );
+    }
+  }
+
+  if (w) {
+    const res = w.width > 0 && w.height > 0 ? `${w.width}×${w.height}` : "—";
+    ui.wtVideo.textContent = `${res} · ${w.fps > 0 ? `${w.fps} fps` : "Conectando…"}`;
+    ui.wtFpsSub.textContent = `${w.codec ?? "—"} · ${w.streamerName ?? ""}`;
+
+    ui.wtDownload.textContent = `${fmtMbpsVal(w.downloadKbps)} Mbps`;
+    ui.wtDownloadSub.textContent = `${fmtBytes(w.bytesReceived)} recebidos`;
+
+    const rttText = w.rttMs !== null ? `${Math.round(w.rttMs)} ms` : "—";
+    const jitText = w.jitterMs !== null ? `${w.jitterMs.toFixed(1).replace(".", ",")} ms` : "—";
+    const lossText = w.lossPct !== null ? `${w.lossPct.toFixed(1).replace(".", ",")}%` : "0%";
+    ui.wtNet.textContent = w.relayed ? "TURN (servidor)" : "Direta (P2P)";
+    ui.wtNetSub.textContent = `RTT ${rttText} · Jitter ${jitText} · Perda ${lossText}`;
+
+    ui.wtDecode.textContent = `${w.videoFrames} frames`;
+    ui.wtDecodeSub.textContent = `Áudio: ${w.audioBuffers} bufs · PLI: ${w.pliCount}`;
+
+    const fpsSeries = watchHistory.map((h) => h.fps);
+    const dlSeries = watchHistory.map((h) => h.downloadMbps);
+    renderSparkline(ui.wtWatchSpark, dlSeries, fpsSeries, 10, 60);
+    ui.wtWatchSparkMeta.textContent = `${summarizeSeries(fpsSeries, "fps", 0)} · ${summarizeSeries(dlSeries, "Mbps")}`;
+  }
+}
+
 function renderStream(s: StreamStatus) {
   const was = streaming;
   streaming = s.active;
+  if (!s.active) {
+    lastStreamStatus = null;
+    streamHistory.length = 0;
+  } else {
+    if (!was) streamHistory.length = 0;
+    lastStreamStatus = s;
+    streamHistory.push({ uploadMbps: s.totalUploadKbps / 1000, fps: s.encodedFps });
+    if (streamHistory.length > MAX_HISTORY) streamHistory.shift();
+  }
   ui.streamForm.hidden = s.active;
   ui.streamLive.hidden = !s.active;
   ui.streamRelay.hidden = !(s.active && s.relayed > 0);
@@ -309,20 +633,41 @@ function renderStream(s: StreamStatus) {
   if (s.active) {
     const v = s.viewers === 1 ? "1 espectador" : `${s.viewers} espectadores`;
     const codecs = s.av1Viewers > 0 && s.h264Viewers > 0 ? ` (${s.av1Viewers} AV1 + ${s.h264Viewers} H.264)` : "";
-    const mbps = s.bitrateKbps > 0 ? ` · ${(s.bitrateKbps / 1000).toFixed(1).replace(".", ",")} Mbps` : "";
+    const mbps =
+      s.bitrateKbps > 0
+        ? s.targetBitrateKbps > 0 && s.bitrateKbps < s.targetBitrateKbps
+          ? ` · ${fmtMbpsVal(s.bitrateKbps)} / ${fmtMbpsVal(s.targetBitrateKbps)} Mbps (balanceando)`
+          : ` · ${fmtMbpsVal(s.bitrateKbps)} Mbps`
+        : "";
+    const comp =
+      s.compensatedViewers > 0
+        ? ` · ${s.compensatedViewers} compensado${s.compensatedViewers > 1 ? "s" : ""} (720p)`
+        : "";
     const health = s.viewers > 0 ? formatHealth(s.rttMs, s.lossPct) : "";
-    ui.streamStats.textContent = `${v}${codecs} · ${s.encoder ?? ""}${mbps}${health ? ` · ${health}` : ""}`;
+    ui.streamStats.textContent = `${v}${codecs} · ${s.encoder ?? ""}${mbps}${comp}${health ? ` · ${health}` : ""}`;
     ui.streamRelayText.textContent =
       s.relayed === 1 ? "1 espectador está recebendo pelo servidor (usa a cota do TURN)."
       : `${s.relayed} espectadores estão recebendo pelo servidor (usa a cota do TURN).`;
   }
-  if (s.error) toast(`A transmissão parou: ${friendly(s.error)}`);
+  if (s.error) toast(`A transmissão parou: ${friendly(s.error)}`, false, 12000);
   if (was !== streaming) renderPeople();
+  renderStatsDialog();
 }
 
 function renderWatch(w: WatchStatus) {
   const before = watchingId;
   watchingId = w.active ? w.streamerId : null;
+  if (!w.active) {
+    lastWatchStatus = null;
+    watchHistory.length = 0;
+  } else {
+    if (before !== watchingId) watchHistory.length = 0;
+    lastWatchStatus = w;
+    if (w.fps > 0 || w.downloadKbps > 0) {
+      watchHistory.push({ fps: w.fps, downloadMbps: w.downloadKbps / 1000 });
+      if (watchHistory.length > MAX_HISTORY) watchHistory.shift();
+    }
+  }
   ui.watching.hidden = !w.active;
   ui.watchRelay.hidden = !(w.active && w.relayed);
   if (w.active) {
@@ -341,9 +686,14 @@ function renderWatch(w: WatchStatus) {
     }
   }
   if (w.ended && w.ended !== "closed") {
-    toast(w.ended === "ended" ? "A transmissão terminou." : `Erro ao assistir: ${friendly(w.ended)}`);
+    if (w.ended === "ended") {
+      toast("A transmissão terminou.");
+    } else {
+      toast(`Erro ao assistir: ${friendly(w.ended)}`, false, 12000);
+    }
   }
   if (before !== watchingId) renderPeople();
+  renderStatsDialog();
 }
 
 // ---- actions
@@ -473,9 +823,18 @@ function videoKbps(res: string, fps: string, codec: "av1" | "h264") {
 
 function renderQualityHint() {
   const codec = activeCodec();
-  const mbps = (videoKbps(ui.resolution.value, ui.fps.value, codec) + 128) / 1000;
+  const perViewerMbps = (videoKbps(ui.resolution.value, ui.fps.value, codec) + 128) / 1000;
   const tip = ui.fps.value === "30" ? "bom para vídeos e filmes" : "melhor para jogos";
-  ui.qualityHint.textContent = `~${mbps.toFixed(1).replace(".", ",")} Mbps de upload por espectador · ${codec.toUpperCase()} · ${tip}`;
+  const peers = room?.peers.length ?? 0;
+  if (peers >= 2) {
+    const totalMbps = perViewerMbps * peers;
+    const totalText = totalMbps >= 45
+      ? `⚠ ~${totalMbps.toFixed(0)} Mbps de upload total (${peers} na sala)`
+      : `~${totalMbps.toFixed(0)} Mbps total (${peers} na sala)`;
+    ui.qualityHint.textContent = `~${perViewerMbps.toFixed(1).replace(".", ",")} Mbps/espectador · ${codec.toUpperCase()} · ${totalText}`;
+  } else {
+    ui.qualityHint.textContent = `~${perViewerMbps.toFixed(1).replace(".", ",")} Mbps de upload por espectador · ${codec.toUpperCase()} · ${tip}`;
+  }
 }
 function renderEncoderInfo() {
   if (!sysInfo) return;
@@ -647,6 +1006,9 @@ async function checkForUpdate(manual = false) {
       if (manual) toast("Você já está na versão mais recente.", true);
       return;
     }
+    if (!manual && settings.skipVersion && update.version === settings.skipVersion) {
+      return;
+    }
     pendingUpdate = update;
     ui.updateTitle.textContent = `Nova versão v${update.version} disponível`;
     ui.updateSubtitle.textContent = update.body?.split("\n")[0]?.trim() || "Clique para baixar e atualizar automaticamente.";
@@ -663,6 +1025,10 @@ ui.installUpdate.onclick = async () => {
   let downloaded = 0;
   let total = 0;
   try {
+    if (settings.skipVersion) {
+      settings.skipVersion = null;
+      await persist();
+    }
     await pendingUpdate.downloadAndInstall((ev) => {
       if (ev.event === "Started") {
         total = ev.data.contentLength ?? 0;
@@ -677,6 +1043,7 @@ ui.installUpdate.onclick = async () => {
         ui.updateSubtitle.textContent = "Instalando… o app será reiniciado.";
       }
     });
+    await invoke("leave_room").catch(() => {});
     await relaunch();
   } catch (e) {
     ui.installUpdate.disabled = false;
@@ -705,6 +1072,59 @@ ui.setupManual.onclick = () => void openSettings();
 ui.refreshSources.onclick = () => void refreshCaptureSources().catch((e) => toast(friendly(e)));
 ui.checkUpdate.onclick = () => void checkForUpdate(true);
 
+interface ReleaseOption {
+  tag: string;
+  version: string;
+  publishedAt: string;
+}
+
+ui.toggleRollback.onclick = async () => {
+  const opening = ui.rollbackBox.hidden;
+  ui.rollbackBox.hidden = !opening;
+  if (!opening) return;
+  ui.rollbackVersion.disabled = false;
+  ui.rollbackVersion.replaceChildren(option("", "Carregando versões…"));
+  ui.installRollback.disabled = true;
+  ui.rollbackStatus.textContent = "Consultando versões anteriores no GitHub…";
+  try {
+    const releases = await invoke<ReleaseOption[]>("list_previous_releases");
+    if (!releases.length) {
+      ui.rollbackVersion.replaceChildren(option("", "Nenhuma versão anterior encontrada"));
+      ui.rollbackStatus.textContent = "Nenhuma versão anterior compatível disponível.";
+      return;
+    }
+    ui.rollbackVersion.replaceChildren(...releases.map((r) => option(r.tag, `v${r.version}`)));
+    ui.installRollback.disabled = false;
+    ui.rollbackStatus.textContent = "Baixa e valida a assinatura oficial do GitHub antes de instalar.";
+  } catch (e) {
+    ui.rollbackVersion.replaceChildren(option("", "Erro ao carregar"));
+    ui.rollbackStatus.textContent = friendly(e);
+  }
+};
+
+ui.installRollback.onclick = async () => {
+  const tag = ui.rollbackVersion.value;
+  if (!tag) return;
+  ui.installRollback.disabled = true;
+  ui.rollbackVersion.disabled = true;
+  ui.rollbackStatus.textContent = `Baixando ${tag}…`;
+  try {
+    await invoke("install_release", { tag });
+  } catch (e) {
+    ui.installRollback.disabled = false;
+    ui.rollbackVersion.disabled = false;
+    ui.rollbackStatus.textContent = friendly(e);
+  }
+};
+
+void listen<{ stage: string; pct: number | null }>("rollback-progress", (e) => {
+  if (e.payload.stage === "installing") {
+    ui.rollbackStatus.textContent = "Instalando versão anterior… o app será reiniciado.";
+  } else if (e.payload.pct !== null) {
+    ui.rollbackStatus.textContent = `Baixando versão anterior… ${e.payload.pct}%`;
+  }
+});
+
 ui.leave.onclick = async () => {
   await invoke("leave_room").catch((e) => toast(friendly(e)));
   showRoom(null);
@@ -712,10 +1132,54 @@ ui.leave.onclick = async () => {
 ui.toggleStream.onclick = toggleStream;
 ui.stopWatch.onclick = () => invoke("stop_watch").catch((e) => toast(friendly(e)));
 $("fullscreen").onclick = () => invoke("toggle_fullscreen").catch((e) => toast(friendly(e)));
+function openStatsDialog() {
+  if (!lastStreamStatus?.active && !lastWatchStatus?.active) return;
+  if (!ui.statsDialog.open) ui.statsDialog.showModal();
+  renderStatsDialog();
+}
+ui.openStreamStats.onclick = openStatsDialog;
+ui.openWatchStats.onclick = openStatsDialog;
+ui.closeStats.onclick = () => ui.statsDialog.close();
+ui.copyStats.onclick = async () => {
+  const lines: string[] = [`Crimson ScreenLive — Diagnóstico`];
+  const s = lastStreamStatus?.active ? lastStreamStatus : null;
+  const w = lastWatchStatus?.active ? lastWatchStatus : null;
+  if (s) {
+    lines.push(
+      `[Transmissão] ${s.width}x${s.height} @ ${Math.round(s.encodedFps)}/${s.targetFps} fps · ${s.encoder ?? "-"}`,
+      `Bitrate: ${fmtMbpsVal(s.bitrateKbps)} / ${fmtMbpsVal(s.targetBitrateKbps)} Mbps · Upload real: ${fmtMbpsVal(s.totalUploadKbps)} Mbps`,
+      `Enviado: ${fmtBytes(s.totalBytesSent)} (TURN: ${fmtBytes(s.totalRelayBytes)}) · Uptime: ${fmtDuration(s.uptimeSecs)} · Overruns: ${s.totalOverruns} · Compensação: ${s.autoCompensate ? "Ativa" : "Off"}`,
+      `Tiers: ${s.activeTiers.join(", ") || "-"}`,
+      `Espectadores (${s.viewers}):`,
+      ...s.viewerDetails.map(
+        (v) =>
+          `  - ${v.name}: ${v.codec}/${tierLabel(v.tier)} · ${v.relayed ? "TURN" : v.relayed === false ? "Direta" : "Conectando"} · ${fmtMbpsVal(v.sendKbps)} Mbps · RTT ${v.rttMs !== null ? Math.round(v.rttMs) + "ms" : "-"} · Jitter ${v.jitterMs !== null ? v.jitterMs.toFixed(1) + "ms" : "-"} · Perda ${v.lossPct !== null ? v.lossPct.toFixed(1) + "%" : "-"} · Overruns ${v.overrunsTotal} · NACK ${v.nackCount ?? 0}${v.reducedQuality ? " [720p Comp.]" : v.degraded ? " [Oscilando]" : ""}`,
+      ),
+    );
+  }
+  if (w) {
+    lines.push(
+      `[Assistindo] ${w.streamerName ?? "-"} · ${w.width}x${w.height} @ ${w.fps} fps · ${w.codec ?? "-"} · ${w.relayed ? "TURN" : "Direta"}`,
+      `Download: ${fmtMbpsVal(w.downloadKbps)} Mbps (${fmtBytes(w.bytesReceived)}) · RTT ${w.rttMs !== null ? Math.round(w.rttMs) + "ms" : "-"} · Jitter ${w.jitterMs !== null ? w.jitterMs.toFixed(1) + "ms" : "-"} · Perda ${w.lossPct !== null ? w.lossPct.toFixed(1) + "%" : "0%"} · Frames ${w.videoFrames} · Áudio ${w.audioBuffers} · PLI ${w.pliCount}`,
+    );
+  }
+  try {
+    await navigator.clipboard.writeText(lines.join("\n"));
+    toast("Diagnóstico copiado!", true);
+  } catch {
+    toast("Não foi possível copiar o diagnóstico.");
+  }
+};
 async function openSettings() {
   await ready;
   ui.settingsError.hidden = true;
   ui.settingsOk.hidden = true;
+  ui.rollbackBox.hidden = true;
+  ui.installRollback.disabled = false;
+  ui.rollbackVersion.disabled = false;
+  ui.rollbackVersion.replaceChildren();
+  ui.rollbackStatus.textContent = "Baixa e valida a assinatura oficial do GitHub antes de instalar.";
+  ui.autoCompensate.checked = settings.autoCompensate;
   ui.serverUrl.value = settings.serverUrl;
   ui.serverKey.value = settings.serverKey;
   ui.shortcutMute.value = settings.shortcutMute;
@@ -730,7 +1194,7 @@ async function openSettings() {
   const codecRadio = document.querySelector<HTMLInputElement>(`input[name="video-codec"][value="${codec}"]`);
   if (codecRadio) codecRadio.checked = true;
   ui.codecHelp.textContent = sysInfo?.av1Encoder
-    ? `Neste PC: ${sysInfo.av1Encoder} disponível. Use H.264 se algum amigo estiver numa versão antiga do app.`
+    ? `Neste PC: ${sysInfo.av1Encoder} disponível. No modo Automático, espectadores sem AV1 recebem H.264 automaticamente.`
     : "Neste PC não há codificador AV1 por hardware; o modo Automático usará H.264.";
   void loadAudioSources();
   void loadTurnUsage();
@@ -834,6 +1298,7 @@ ui.settingsForm.addEventListener("submit", (e) => {
   ui.settingsError.hidden = true;
   const next: Settings = {
     ...settings,
+    autoCompensate: ui.autoCompensate.checked,
     serverUrl: url,
     serverKey: ui.serverKey.value.trim(),
     shortcutMute: ui.shortcutMute.value.trim(),

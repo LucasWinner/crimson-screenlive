@@ -8,6 +8,10 @@ use tauri::{AppHandle, Manager};
 /// No hardcoded personal server in public builds; users paste a server invite or configure one.
 pub const DEFAULT_SERVER: &str = "";
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
@@ -36,6 +40,11 @@ pub struct Settings {
     pub shortcut_mute: String,
     /// Global shortcut to stop active stream (empty = disabled).
     pub shortcut_stop: String,
+    /// Version ignored by automatic update checks (set after a rollback).
+    pub skip_version: Option<String>,
+    /// Enable 3-layer network balancing and per-viewer 720p compensation.
+    #[serde(default = "default_true")]
+    pub auto_compensate: bool,
 }
 
 impl Default for Settings {
@@ -56,6 +65,8 @@ impl Default for Settings {
             watch_muted: false,
             shortcut_mute: "Ctrl+Shift+M".into(),
             shortcut_stop: "Ctrl+Shift+S".into(),
+            skip_version: None,
+            auto_compensate: true,
         }
     }
 }
@@ -67,7 +78,14 @@ impl Settings {
             "none" => AudioChoice::None,
             "all" => AudioChoice::All,
             "app" if !self.audio_app.is_empty() => AudioChoice::App(self.audio_app.clone()),
-            _ if self.audio_exclude.is_empty() => AudioChoice::AllButDiscord,
+            _ if self.audio_exclude.is_empty()
+                || matches!(
+                    self.audio_exclude.to_ascii_lowercase().as_str(),
+                    "discord.exe" | "discordptb.exe" | "discordcanary.exe"
+                ) =>
+            {
+                AudioChoice::AllButDiscord
+            }
             _ => AudioChoice::AllExcept(self.audio_exclude.clone()),
         }
     }
@@ -108,13 +126,23 @@ pub fn get_settings(app: AppHandle) -> Settings {
     load(&app)
 }
 
+/// Persists settings JSON without touching global shortcuts.
+pub fn save_json(app: &AppHandle, settings: &Settings) -> Result<(), String> {
+    let p = path(app).ok_or("no config directory")?;
+    if let Some(dir) = p.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let json = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
+    std::fs::write(p, json).map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 pub fn save_settings(app: AppHandle, mut settings: Settings) -> Result<(), String> {
     settings.nickname = settings.nickname.trim().to_string();
     settings.server_url = settings.server_url.trim().trim_end_matches('/').to_string();
     settings.server_key = settings.server_key.trim().to_string();
     if !settings.server_url.is_empty() {
-        screenlive_core::signaling::Server::with_key(&settings.server_url, Some(&settings.server_key))
+        screenlive_core::signaling::Server::with_key(&settings.server_url, (!settings.server_key.trim().is_empty()).then_some(settings.server_key.as_str()))
             .map_err(|e| e.to_string())?;
     }
     if !matches!(settings.codec.as_str(), "auto" | "av1" | "h264") {
@@ -128,13 +156,11 @@ pub fn save_settings(app: AppHandle, mut settings: Settings) -> Result<(), Strin
     };
     settings.shortcut_mute = settings.shortcut_mute.trim().to_string();
     settings.shortcut_stop = settings.shortcut_stop.trim().to_string();
-    crate::apply_shortcuts(&app, &settings)?;
-    let p = path(&app).ok_or("no config directory")?;
-    if let Some(dir) = p.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let prev = load(&app);
+    if prev.shortcut_mute != settings.shortcut_mute || prev.shortcut_stop != settings.shortcut_stop {
+        crate::apply_shortcuts(&app, &settings)?;
     }
-    let json = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
-    std::fs::write(p, json).map_err(|e| e.to_string())
+    save_json(&app, &settings)
 }
 
 #[cfg(test)]
@@ -145,7 +171,10 @@ mod tests {
     #[test]
     fn audio_choice_mapping() {
         let mut s = Settings::default();
-        assert_eq!(s.audio_choice(), AudioChoice::AllExcept("Discord.exe".into()));
+        assert_eq!(s.audio_choice(), AudioChoice::AllButDiscord);
+
+        s.audio_exclude = "spotify.exe".into();
+        assert_eq!(s.audio_choice(), AudioChoice::AllExcept("spotify.exe".into()));
 
         s.audio_exclude.clear();
         assert_eq!(s.audio_choice(), AudioChoice::AllButDiscord);

@@ -3,6 +3,17 @@
 Todas as mudanças notáveis neste projeto são documentadas neste arquivo.
 O formato é baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e este projeto segue [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
+## [1.0.5] - 2026-12-11
+
+### Adicionado
+- **Compensação automática de rede em 3 camadas e suporte a até 8 espectadores:** aumento do limite simultâneo de espectadores (`MAX_VIEWERS = 8` no streamer e `MAX_PEERS = 10` na sinalização), proteção global de upload, rebaixamento individual automático para `720p60` suave apenas para quem oscilar (com retorno automático à qualidade total) e toggle **Compensação automática de rede** em ⚙️ Configurações.
+- **Estatísticas avançadas em tempo real:** novo painel acessível pelo botão **Estatísticas** (ao transmitir ou assistir) com FPS real codificado/decodificado, bitrate efetivo vs. alvo, upload/download real, gráfico sparkline dos últimos 60 s, tiers/encoders ativos, tabela detalhada por espectador (codec, rota Direta/TURN, taxa, RTT, jitter, perda %, overruns/NACK, estado) e cópia rápida de diagnóstico.
+- **Voltar para versão anterior (rollback):** nova opção **Voltar versão** em ⚙️ Configurações que lista releases anteriores assinadas no GitHub (`latest.json`), valida a assinatura Ed25519 via `tauri-plugin-updater`, baixa/instala a versão escolhida preservando suas configurações e registra `skipVersion` para não re-sugerir automaticamente a versão anterior problemática na inicialização.
+
+### Corrigido
+- **Travamentos, artefatos de imagem e baixo FPS em transmissões com 5+ espectadores:** habilitado NACK/RTX nos transceivers WebRTC, `plc`/`inband-fec` no `opusdec`, jitterbuffer de `180 ms`, filtro de AV1 apenas para decodificação por hardware real no viewer (evitando queda de FPS por CPU), gate `drop-until-keyframe` por espectador, descarte de queries `ALLOCATION` em tiers dinâmicos e watchdog PLI anti-congelamento.
+- **Estabilidade do app desktop e sinalização:** corrigido hot-swap automático de áudio ao abrir/reiniciar o Discord, reconexão não-bloqueante da sala, foco de teclado e atalho `Ctrl+Shift+M` no player, fechamento limpo quando ocioso e poda de sockets zumbis com envio seguro no Worker de sinalização.
+
 ## [1.0.4] - 2026-12-01
 
 ### Adicionado

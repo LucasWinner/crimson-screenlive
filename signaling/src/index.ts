@@ -48,16 +48,21 @@ export interface Peer {
   streaming: boolean;
 }
 
-const MAX_PEERS = 8;
+const MAX_PEERS = 10;
 const MAX_MESSAGE_BYTES = 64 * 1024;
 const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // no 0/O/1/I
 const CODE_RE = /^[A-HJ-NP-Z2-9]{6}$/;
 /** Client-reported RTP bytes exclude UDP/SRTP/TURN headers; pad the estimate. */
 const OVERHEAD = 1.1;
-/** One report covers ~15 s of at most 4 viewers; cap per-report delta. */
-const MAX_REPORT_BYTES = 250_000_000;
-const MIN_REPORT_INTERVAL_MS = 5000;
+/** One report covers ~15 s of up to 9 viewers at >=20 Mbps; cap per-report delta. */
+const MAX_REPORT_BYTES = 600_000_000;
+const MIN_REPORT_INTERVAL_MS = 2000;
+const STALE_PEER_MS = 65_000;
 const GB = 1024 ** 3;
+
+export function limits() {
+  return { MAX_PEERS, MAX_REPORT_BYTES, MIN_REPORT_INTERVAL_MS, STALE_PEER_MS };
+}
 const PUBLIC_STUN = [{ urls: ["stun:stun.cloudflare.com:3478", "stun:stun.l.google.com:19302"] }];
 
 const CORS = {
@@ -223,6 +228,8 @@ export default {
  */
 interface SocketState extends Peer {
   lastTurnReportAt?: number;
+  lastSeenAt?: number;
+  clientIp?: string;
 }
 
 function publicPeer(p: SocketState): Peer {
@@ -243,17 +250,23 @@ export class Room {
     const name = cleanName(url.searchParams.get("name"));
     if (!name) return json({ error: "missing name" }, 400);
 
-    if (this.ctx.getWebSockets().length >= MAX_PEERS) return json({ error: "room is full" }, 409);
+    const clientIp = request.headers.get("cf-connecting-ip")?.trim() || undefined;
+    const reconnect = { nameLower: name.toLowerCase(), clientIp };
+    this.pruneSockets(Date.now(), reconnect);
+
+    if (this.activeSockets().length >= MAX_PEERS) return json({ error: "room is full" }, 409);
 
     // Fetch ICE/TURN credentials before accepting the WebSocket so no room
     // broadcasts can interleave ahead of "welcome".
     const ice = await memberIce(this.env);
-    const sockets = this.ctx.getWebSockets();
+    const now = Date.now();
+    this.pruneSockets(now, reconnect);
+    const sockets = this.activeSockets();
     if (sockets.length >= MAX_PEERS) return json({ error: "room is full" }, 409);
 
     const pair = new WebSocketPair();
     const [client, server] = [pair[0], pair[1]];
-    const state: SocketState = { id: randomString(10), name, streaming: false };
+    const state: SocketState = { id: randomString(10), name, streaming: false, lastSeenAt: now, clientIp };
     const peer = publicPeer(state);
     const others = sockets
       .map((ws) => ws.deserializeAttachment() as SocketState | null)
@@ -263,7 +276,11 @@ export class Room {
     this.ctx.acceptWebSocket(server);
     server.serializeAttachment(state);
 
-    server.send(JSON.stringify({ type: "welcome", id: peer.id, peers: others, ...ice }));
+    if (!this.sendJson(server, { type: "welcome", id: peer.id, peers: others, ...ice })) {
+      this.leave(server);
+      this.closeSilently(server, 1011, "send failed");
+      return new Response(null, { status: 101, webSocket: client });
+    }
     this.broadcast({ type: "peer-joined", peer }, peer.id);
 
     return new Response(null, { status: 101, webSocket: client });
@@ -284,6 +301,12 @@ export class Room {
       return this.sendError(ws, "invalid JSON");
     }
 
+    const now = Date.now();
+    if (!me.lastSeenAt || now - me.lastSeenAt >= 5000) {
+      me.lastSeenAt = now;
+      ws.serializeAttachment(me);
+    }
+
     switch (msg.type) {
       case "signal": {
         if (!msg.payload || typeof msg.payload !== "object" || Array.isArray(msg.payload)) {
@@ -294,7 +317,11 @@ export class Room {
         }
         const target = this.findSocket(msg.to);
         if (!target) return this.sendError(ws, `peer ${msg.to} not in room`);
-        target.send(JSON.stringify({ type: "signal", from: me.id, payload: msg.payload }));
+        if (!this.sendJson(target, { type: "signal", from: me.id, payload: msg.payload })) {
+          this.leave(target);
+          this.closeSilently(target, 1011, "send failed");
+          return this.sendError(ws, `peer ${msg.to} not in room`);
+        }
         return;
       }
       case "stream": {
@@ -308,7 +335,6 @@ export class Room {
         if (!Number.isFinite(bytes) || bytes <= 0 || bytes > MAX_REPORT_BYTES) {
           return this.sendError(ws, "invalid turn-usage");
         }
-        const now = Date.now();
         if (me.lastTurnReportAt && now - me.lastTurnReportAt < MIN_REPORT_INTERVAL_MS) {
           return this.sendError(ws, "turn-usage reported too frequently");
         }
@@ -318,7 +344,7 @@ export class Room {
         return;
       }
       case "ping":
-        ws.send(JSON.stringify({ type: "pong" }));
+        this.sendJson(ws, { type: "pong" });
         return;
       default:
         return this.sendError(ws, `unknown message type: ${msg.type}`);
@@ -327,15 +353,41 @@ export class Room {
 
   async webSocketClose(ws: WebSocket, code: number): Promise<void> {
     this.leave(ws);
-    try {
-      ws.close(code === 1005 ? 1000 : code, "bye");
-    } catch {
-      /* already closed */
-    }
+    this.closeSilently(ws, code === 1005 ? 1000 : code, "bye");
   }
 
   async webSocketError(ws: WebSocket): Promise<void> {
     this.leave(ws);
+  }
+
+  private activeSockets(): WebSocket[] {
+    return this.ctx.getWebSockets().filter((ws) => {
+      const readyState = (ws as { readyState?: number }).readyState;
+      if (typeof readyState === "number" && readyState !== 1) return false;
+      return ws.deserializeAttachment() !== null;
+    });
+  }
+
+  private pruneSockets(now: number, reconnect?: { nameLower: string; clientIp?: string }): void {
+    for (const ws of this.ctx.getWebSockets()) {
+      const state = ws.deserializeAttachment() as SocketState | null;
+      if (!state) {
+        this.closeSilently(ws, 1000, "gone");
+        continue;
+      }
+      const readyState = (ws as { readyState?: number }).readyState;
+      const closed = typeof readyState === "number" && readyState !== 1;
+      const stale = typeof state.lastSeenAt === "number" && now - state.lastSeenAt > STALE_PEER_MS;
+      const samePeerReconnect =
+        reconnect !== undefined &&
+        state.name.toLowerCase() === reconnect.nameLower &&
+        ((reconnect.clientIp !== undefined && state.clientIp === reconnect.clientIp) ||
+          (typeof state.lastSeenAt === "number" && now - state.lastSeenAt > 25_000));
+      if (closed || stale || samePeerReconnect) {
+        this.leave(ws);
+        this.closeSilently(ws, 1001, samePeerReconnect ? "replaced" : "stale");
+      }
+    }
   }
 
   private leave(ws: WebSocket): void {
@@ -351,23 +403,46 @@ export class Room {
 
   private findSocket(id: unknown): WebSocket | undefined {
     if (typeof id !== "string") return undefined;
-    return this.ctx.getWebSockets().find((ws) => (ws.deserializeAttachment() as Peer | null)?.id === id);
+    return this.activeSockets().find((ws) => (ws.deserializeAttachment() as SocketState | null)?.id === id);
   }
 
   private broadcast(msg: unknown, exceptId: string): void {
     const data = JSON.stringify(msg);
-    for (const ws of this.ctx.getWebSockets()) {
-      if ((ws.deserializeAttachment() as Peer | null)?.id === exceptId) continue;
+    const dead: WebSocket[] = [];
+    for (const ws of this.activeSockets()) {
+      const peer = ws.deserializeAttachment() as SocketState | null;
+      if (!peer || peer.id === exceptId) continue;
       try {
         ws.send(data);
       } catch {
-        /* socket closing */
+        dead.push(ws);
       }
+    }
+    for (const ws of dead) {
+      this.leave(ws);
+      this.closeSilently(ws, 1011, "send failed");
+    }
+  }
+
+  private sendJson(ws: WebSocket, msg: unknown): boolean {
+    try {
+      ws.send(JSON.stringify(msg));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private closeSilently(ws: WebSocket, code: number, reason: string): void {
+    try {
+      ws.close(code, reason);
+    } catch {
+      /* already closed */
     }
   }
 
   private sendError(ws: WebSocket, message: string): void {
-    ws.send(JSON.stringify({ type: "error", message }));
+    this.sendJson(ws, { type: "error", message });
   }
 }
 

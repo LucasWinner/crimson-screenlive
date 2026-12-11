@@ -123,6 +123,49 @@ pub fn pick_h264_for_memory(memory: Memory) -> Result<EncoderSpec> {
         .ok_or_else(|| anyhow::anyhow!("no compatible H.264 fallback encoder found"))
 }
 
+fn vendor(factory: &str) -> &'static str {
+    if factory.starts_with("amf") {
+        "amf"
+    } else if factory.starts_with("nvd3d11") {
+        "nvd3d11"
+    } else if factory.starts_with("nv") {
+        "nv"
+    } else if factory.starts_with("qsv") {
+        "qsv"
+    } else if factory.starts_with("va") {
+        "va"
+    } else if factory.starts_with("mf") {
+        "mf"
+    } else {
+        ""
+    }
+}
+
+/// Returns usable H.264 encoders ordered for a parallel `CompatH264` tier
+/// alongside `primary`: same vendor & memory first, then same memory hardware,
+/// then other hardware, then CPU fallbacks.
+pub fn h264_candidates_for(primary: &EncoderSpec) -> Vec<EncoderSpec> {
+    let avail: Vec<EncoderSpec> =
+        available().into_iter().filter(|c| c.codec == VideoCodec::H264).collect();
+    let v = vendor(primary.factory);
+    let mut out = Vec::with_capacity(avail.len());
+    let mut push_matching = |pred: &dyn Fn(&EncoderSpec) -> bool| {
+        for &c in &avail {
+            if pred(&c) && !out.iter().any(|e: &EncoderSpec| e.factory == c.factory) {
+                out.push(c);
+            }
+        }
+    };
+    if !v.is_empty() {
+        push_matching(&|c| c.hardware && c.memory == primary.memory && vendor(c.factory) == v);
+        push_matching(&|c| c.hardware && vendor(c.factory) == v);
+    }
+    push_matching(&|c| c.hardware && c.memory == primary.memory);
+    push_matching(&|c| c.hardware);
+    push_matching(&|_| true);
+    out
+}
+
 /// Sets a property from its string form, skipping it if this encoder version
 /// doesn't have it or rejects the value (property names differ across versions).
 pub(crate) fn set_if(elem: &gst::Element, name: &str, value: &str) {
@@ -151,23 +194,25 @@ pub fn build(spec: &EncoderSpec, s: &EncoderSettings) -> Result<gst::Element> {
     match spec.factory {
         "amfav1enc" => {
             set_if(&enc, "usage", "low-latency");
-            set_if(&enc, "preset", "speed");
+            set_if(&enc, "preset", "balanced");
             set_if(&enc, "rate-control", "cbr");
             set_if(&enc, "bitrate", &br);
             set_if(&enc, "max-bitrate", &br);
             set_if(&enc, "gop-size", &gop);
+            set_if(&enc, "min-force-key-unit-interval", "500000000");
         }
         "amfh264enc" => {
             set_if(&enc, "usage", "ultra-low-latency");
-            set_if(&enc, "preset", "speed");
+            set_if(&enc, "preset", "balanced");
             set_if(&enc, "rate-control", "cbr");
             set_if(&enc, "bitrate", &br);
             set_if(&enc, "max-bitrate", &br);
             set_if(&enc, "gop-size", &gop);
             set_if(&enc, "b-frames", "0");
+            set_if(&enc, "min-force-key-unit-interval", "500000000");
         }
         "nvd3d11av1enc" | "nvav1enc" | "nvd3d11h264enc" | "nvh264enc" => {
-            set_if(&enc, "preset", "p1");
+            set_if(&enc, "preset", "p3");
             set_if(&enc, "tune", "ultra-low-latency");
             set_if(&enc, "rate-control", "cbr");
             set_if(&enc, "rc-mode", "cbr");
@@ -177,30 +222,34 @@ pub fn build(spec: &EncoderSpec, s: &EncoderSettings) -> Result<gst::Element> {
             set_if(&enc, "gop-size", &gop);
             set_if(&enc, "bframes", "0");
             set_if(&enc, "b-frames", "0");
+            set_if(&enc, "min-force-key-unit-interval", "500000000");
         }
         "qsvav1enc" | "qsvh264enc" => {
-            set_if(&enc, "target-usage", "7");
+            set_if(&enc, "target-usage", "4");
             set_if(&enc, "rate-control", "cbr");
             set_if(&enc, "low-latency", "true");
             set_if(&enc, "bitrate", &br);
             set_if(&enc, "gop-size", &gop);
             set_if(&enc, "b-frames", "0");
             set_if(&enc, "bframes", "0");
+            set_if(&enc, "min-force-key-unit-interval", "500000000");
         }
         "mfh264enc" => {
             set_if(&enc, "rc-mode", "cbr");
             set_if(&enc, "low-latency", "true");
-            set_if(&enc, "quality-vs-speed", "0");
+            set_if(&enc, "quality-vs-speed", "50");
             set_if(&enc, "bitrate", &br);
             set_if(&enc, "gop-size", &gop);
             set_if(&enc, "bframes", "0");
+            set_if(&enc, "min-force-key-unit-interval", "500000000");
         }
         "vaav1lpenc" | "vaav1enc" | "vah264lpenc" | "vah264enc" => {
             set_if(&enc, "rate-control", "cbr");
-            set_if(&enc, "target-usage", "7");
+            set_if(&enc, "target-usage", "4");
             set_if(&enc, "bitrate", &br);
             set_if(&enc, "key-int-max", &gop);
             set_if(&enc, "b-frames", "0");
+            set_if(&enc, "min-force-key-unit-interval", "500000000");
         }
         "x264enc" => {
             set_if(&enc, "tune", "zerolatency");

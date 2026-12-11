@@ -61,7 +61,7 @@ impl AppState {
         let mut s = settings::load(app);
         s.watch_muted = !s.watch_muted;
         viewer.set_volume(s.watch_volume, s.watch_muted);
-        let _ = settings::save_settings(app.clone(), s.clone());
+        let _ = settings::save_json(app, &s);
         let _ = app.emit(
             "watch-volume-changed",
             serde_json::json!({ "volume": s.watch_volume, "muted": s.watch_muted }),
@@ -122,11 +122,31 @@ impl Stoppable for Viewer {
     }
 }
 
+static STOPPING_STREAMER: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
+static STOPPING_VIEWER: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
+
 /// Tears down a GStreamer pipeline off the Win32/Tauri UI thread so
 /// `set_state(Null)` and DXGI/WASAPI teardown never freeze the window.
-fn stop_active_in_background<T: Stoppable>(active: Active<T>) {
+fn stop_active_in_background<T: Stoppable>(
+    active: Active<T>,
+    slot: &'static Mutex<Option<std::thread::JoinHandle<()>>>,
+) {
     active.bus_task.abort();
-    std::thread::spawn(move || active.obj.stop_pipeline());
+    let prev = slot.lock().unwrap().take();
+    let handle = std::thread::spawn(move || {
+        if let Some(p) = prev {
+            let _ = p.join();
+        }
+        active.obj.stop_pipeline();
+    });
+    *slot.lock().unwrap() = Some(handle);
+}
+
+fn wait_pending_stop(slot: &'static Mutex<Option<std::thread::JoinHandle<()>>>) {
+    let handle = slot.lock().unwrap().take();
+    if let Some(h) = handle {
+        let _ = h.join();
+    }
 }
 
 struct Room {
@@ -141,6 +161,8 @@ struct Room {
     streamer: Option<Active<Streamer>>,
     viewer: Option<Active<Viewer>>,
     loop_task: Option<JoinHandle<()>>,
+    watch_discord_audio: bool,
+    excluded_discord_pid: Option<u32>,
     discord_missing_at_stream_start: bool,
     discord_started_late: bool,
     discord_excluded_live: bool,
@@ -155,6 +177,26 @@ pub struct RoomView {
     peers: Vec<Peer>,
 }
 
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct ViewerDetail {
+    id: String,
+    name: String,
+    codec: String,
+    tier: String,
+    relayed: Option<bool>,
+    reduced_quality: bool,
+    send_kbps: u32,
+    bytes_sent: u64,
+    rtt_ms: Option<f64>,
+    jitter_ms: Option<f64>,
+    loss_pct: Option<f64>,
+    overruns_total: u64,
+    nack_count: Option<u64>,
+    waiting_keyframe: bool,
+    degraded: bool,
+}
+
 #[derive(Serialize, Clone, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct StreamStatus {
@@ -166,6 +208,20 @@ pub struct StreamStatus {
     /// How many viewers go through the TURN relay.
     relayed: usize,
     bitrate_kbps: u32,
+    target_bitrate_kbps: u32,
+    compensated_viewers: usize,
+    width: u32,
+    height: u32,
+    target_fps: u32,
+    encoded_fps: f64,
+    uptime_secs: u64,
+    total_upload_kbps: u32,
+    total_bytes_sent: u64,
+    total_relay_bytes: u64,
+    total_overruns: u64,
+    active_tiers: Vec<String>,
+    auto_compensate: bool,
+    viewer_details: Vec<ViewerDetail>,
     rtt_ms: Option<f64>,
     loss_pct: Option<f64>,
     discord_started_late: bool,
@@ -187,6 +243,12 @@ pub struct WatchStatus {
     relayed: bool,
     rtt_ms: Option<f64>,
     loss_pct: Option<f64>,
+    download_kbps: u32,
+    jitter_ms: Option<f64>,
+    video_frames: u64,
+    audio_buffers: u64,
+    pli_count: u64,
+    bytes_received: u64,
     /// Why watching ended: "ended" (streamer stopped), "closed" (window closed), or an error.
     ended: Option<String>,
 }
@@ -348,8 +410,13 @@ pub async fn start_stream(
     let choice = saved.audio_choice();
     let codec = saved.codec_choice();
     let bitrate_override = bitrate_kbps.or(saved.bitrate_kbps);
-    let discord_missing = matches!(choice, screenlive_core::procs::AudioChoice::AllButDiscord)
-        && screenlive_core::procs::discord_root_pid().is_none();
+    let watch_discord = matches!(choice, screenlive_core::procs::AudioChoice::AllButDiscord);
+    let excluded_discord_pid = if watch_discord {
+        screenlive_core::procs::discord_root_pid()
+    } else {
+        None
+    };
+    let discord_missing = watch_discord && excluded_discord_pid.is_none();
     let audio = screenlive_core::procs::resolve_audio(&choice).map_err(|e| {
         let msg = e.to_string();
         match msg.strip_suffix(" is not running") {
@@ -390,6 +457,7 @@ pub async fn start_stream(
 
     // Run on blocking pool so interactive OS capture pickers (e.g. Linux portal) don't block the UI thread.
     let (streamer, target_kbps) = tauri::async_runtime::spawn_blocking(move || {
+        wait_pending_stop(&STOPPING_STREAMER);
         let mut last_err = None;
         for spec in candidates {
             let (format, target_kbps) = quality(&quality_preset, spec.codec, bitrate_override);
@@ -398,7 +466,8 @@ pub async fn start_stream(
                 audio,
                 format,
                 bitrate_kbps: target_kbps,
-                auto_bitrate: bitrate_override.is_none(),
+                auto_bitrate: saved.auto_compensate,
+                per_viewer_compensation: saved.auto_compensate,
                 codec,
                 encoder: Some(spec.factory.to_string()),
                 relay_saver: false,
@@ -426,6 +495,7 @@ pub async fn start_stream(
     .await
     .map_err(|e| format!("falha ao iniciar captura: {e}"))??;
 
+    let telem = streamer.telemetry();
     let status = StreamStatus {
         active: true,
         encoder: Some(streamer.encoder.label.to_string()),
@@ -434,6 +504,20 @@ pub async fn start_stream(
         h264_viewers: 0,
         relayed: 0,
         bitrate_kbps: target_kbps,
+        target_bitrate_kbps: target_kbps,
+        compensated_viewers: 0,
+        width: telem.width,
+        height: telem.height,
+        target_fps: telem.target_fps,
+        encoded_fps: telem.encoded_fps,
+        uptime_secs: telem.uptime_secs,
+        total_upload_kbps: telem.total_upload_kbps,
+        total_bytes_sent: telem.total_bytes_sent,
+        total_relay_bytes: telem.total_relay_bytes,
+        total_overruns: telem.total_overruns,
+        active_tiers: telem.active_tiers,
+        auto_compensate: telem.auto_compensate,
+        viewer_details: Vec::new(),
         rtt_ms: None,
         loss_pct: None,
         discord_started_late: false,
@@ -476,6 +560,8 @@ pub async fn start_stream(
                 }
             })
         };
+        room.watch_discord_audio = watch_discord;
+        room.excluded_discord_pid = excluded_discord_pid;
         room.discord_missing_at_stream_start = discord_missing;
         room.discord_started_late = false;
         room.discord_excluded_live = false;
@@ -495,7 +581,7 @@ pub fn stop_stream(app: AppHandle, state: State<'_, AppState>) {
 }
 
 #[tauri::command]
-pub fn watch(app: AppHandle, state: State<'_, AppState>, peer_id: String) -> CmdResult<WatchStatus> {
+pub async fn watch(app: AppHandle, state: State<'_, AppState>, peer_id: String) -> CmdResult<WatchStatus> {
     let shared = state.room.clone();
     let (gen, peer, sig, ice, old) = {
         let mut guard = shared.lock().unwrap();
@@ -507,12 +593,12 @@ pub fn watch(app: AppHandle, state: State<'_, AppState>, peer_id: String) -> Cmd
         (room.generation, peer, room.sig.clone(), room.ice.clone(), room.viewer.take())
     };
     if let Some(old) = old {
-        stop_active_in_background(old);
+        stop_active_in_background(old, &STOPPING_VIEWER);
     }
-    start_watching_peer(&app, &shared, gen, peer, sig, ice)
+    start_watching_peer(&app, &shared, gen, peer, sig, ice).await
 }
 
-fn start_watching_peer(
+async fn start_watching_peer(
     app: &AppHandle,
     shared: &Shared,
     gen: u64,
@@ -524,32 +610,24 @@ fn start_watching_peer(
     let surface_hwnd = app
         .try_state::<Mutex<Option<PlayerSurface>>>()
         .and_then(|s| s.lock().unwrap().as_ref().map(|p| p.hwnd()));
-    let viewer = Arc::new(
-        Viewer::new_with_window(peer.clone(), sig, &ice, false, surface_hwnd).map_err(|e| format!("{e:#}"))?,
-    );
-    viewer.set_volume(saved.watch_volume, saved.watch_muted);
-    viewer.start().map_err(|e| format!("{e:#}"))?;
-
-    if surface_hwnd.is_some() {
-        if let Some(win) = app.get_webview_window("player") {
-            let _ = win.set_title(&format!("Crimson ScreenLive — Assistindo {}", peer.name));
-            let _ = win.show();
-            let _ = win.set_focus();
-            if let (Ok(size), Ok(scale)) = (win.inner_size(), win.scale_factor()) {
-                let fs = win.is_fullscreen().unwrap_or(false);
-                if let Some(surf) = app.try_state::<Mutex<Option<PlayerSurface>>>() {
-                    if let Some(p) = surf.lock().unwrap().as_ref() {
-                        p.sync(fs, size.width, size.height, scale);
-                    }
-                }
-            }
-        }
-    }
+    let peer_for_task = peer.clone();
+    let viewer = tauri::async_runtime::spawn_blocking(move || {
+        wait_pending_stop(&STOPPING_VIEWER);
+        let viewer = Arc::new(
+            Viewer::new_with_window(peer_for_task, sig, &ice, false, surface_hwnd)
+                .map_err(|e| format!("{e:#}"))?,
+        );
+        viewer.set_volume(saved.watch_volume, saved.watch_muted);
+        viewer.start().map_err(|e| format!("{e:#}"))?;
+        Ok::<Arc<Viewer>, String>(viewer)
+    })
+    .await
+    .map_err(|e| format!("falha ao iniciar player: {e}"))??;
 
     let status = WatchStatus {
         active: true,
-        streamer_id: Some(peer.id),
-        streamer_name: Some(peer.name),
+        streamer_id: Some(peer.id.clone()),
+        streamer_name: Some(peer.name.clone()),
         ..Default::default()
     };
 
@@ -557,7 +635,7 @@ fn start_watching_peer(
         let mut guard = shared.lock().unwrap();
         let Some(room) = guard.as_mut().filter(|r| r.generation == gen) else {
             drop(guard);
-            viewer.stop();
+            std::thread::spawn(move || viewer.stop());
             return Err("você saiu da sala".into());
         };
         let bus_task = {
@@ -580,7 +658,23 @@ fn start_watching_peer(
         room.viewer.replace(Active { obj: viewer, bus_task })
     };
     if let Some(old) = displaced {
-        stop_active_in_background(old);
+        stop_active_in_background(old, &STOPPING_VIEWER);
+    }
+
+    if surface_hwnd.is_some() {
+        if let Some(win) = app.get_webview_window("player") {
+            let _ = win.set_title(&format!("Crimson ScreenLive — Assistindo {}", peer.name));
+            let _ = win.show();
+            let _ = win.set_focus();
+            if let (Ok(size), Ok(scale)) = (win.inner_size(), win.scale_factor()) {
+                let fs = win.is_fullscreen().unwrap_or(false);
+                if let Some(surf) = app.try_state::<Mutex<Option<PlayerSurface>>>() {
+                    if let Some(p) = surf.lock().unwrap().as_ref() {
+                        p.sync(fs, size.width, size.height, scale);
+                    }
+                }
+            }
+        }
     }
 
     let _ = app.emit("watch-status", status.clone());
@@ -606,6 +700,9 @@ pub fn get_watch_state(state: State<'_, AppState>) -> WatchStatus {
         width: stats.width,
         height: stats.height,
         codec: stats.codec,
+        video_frames: stats.video_frames,
+        audio_buffers: stats.audio_buffers,
+        pli_count: stats.pli_count,
         ..Default::default()
     }
 }
@@ -643,6 +740,22 @@ pub fn toggle_fullscreen(app: AppHandle, state: State<'_, AppState>) -> CmdResul
 }
 
 #[tauri::command]
+pub fn exit_fullscreen(app: AppHandle) {
+    if let Some(win) = app.get_webview_window("player") {
+        let _ = win.set_fullscreen(false);
+        if let Some(surf) = app.try_state::<Mutex<Option<PlayerSurface>>>() {
+            if let Some(p) = surf.lock().unwrap().as_ref() {
+                if let (Ok(size), Ok(scale)) = (win.inner_size(), win.scale_factor()) {
+                    p.sync(false, size.width, size.height, scale);
+                } else {
+                    p.set_fullscreen(false);
+                }
+            }
+        }
+    }
+}
+
+#[tauri::command]
 pub fn set_watch_volume(app: AppHandle, state: State<'_, AppState>, volume: f64, muted: bool) -> CmdResult<()> {
     let v = if volume.is_finite() { volume.clamp(0.0, 2.0) } else { 1.0 };
     let viewer = state.room.lock().unwrap().as_ref().and_then(|r| Some(r.viewer.as_ref()?.obj.clone()));
@@ -652,7 +765,7 @@ pub fn set_watch_volume(app: AppHandle, state: State<'_, AppState>, volume: f64,
     let mut s = settings::load(&app);
     s.watch_volume = v;
     s.watch_muted = muted;
-    settings::save_settings(app, s)
+    settings::save_json(&app, &s)
 }
 
 // ---------------------------------------------------------------- internals
@@ -684,6 +797,8 @@ async fn join(app: AppHandle, shared: Shared, server: Server, code: String, name
         streamer: None,
         viewer: None,
         loop_task: None,
+        watch_discord_audio: false,
+        excluded_discord_pid: None,
         discord_missing_at_stream_start: false,
         discord_started_late: false,
         discord_excluded_live: false,
@@ -706,10 +821,10 @@ async fn join(app: AppHandle, shared: Shared, server: Server, code: String, name
 
 fn shutdown(mut room: Room) {
     if let Some(s) = room.streamer.take() {
-        stop_active_in_background(s);
+        stop_active_in_background(s, &STOPPING_STREAMER);
     }
     if let Some(v) = room.viewer.take() {
-        stop_active_in_background(v);
+        stop_active_in_background(v, &STOPPING_VIEWER);
     }
     room.sig.close();
     if let Some(t) = room.loop_task.take() {
@@ -717,9 +832,16 @@ fn shutdown(mut room: Room) {
     }
 }
 
+enum DiscordSync {
+    Unchanged,
+    Excluded(u32),
+    Cleared,
+}
+
 async fn room_loop(app: AppHandle, shared: Shared, gen: u64, mut events: tokio::sync::mpsc::UnboundedReceiver<ServerMsg>) {
     let mut tick = tokio::time::interval(Duration::from_secs(1));
-    let (mut last_frames, mut last_at) = (0u64, Instant::now());
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let (mut last_frames, mut last_bytes, mut last_at) = (0u64, 0u64, Instant::now());
     let mut ticks = 0u64;
     loop {
         tokio::select! {
@@ -784,10 +906,11 @@ async fn room_loop(app: AppHandle, shared: Shared, gen: u64, mut events: tokio::
                         };
                         events = new_events;
                         if let Some(old) = old_viewer {
-                            stop_active_in_background(old);
+                            stop_active_in_background(old, &STOPPING_VIEWER);
                         }
                         if let Some(s) = streamer {
-                            s.reconnected(sig.clone(), ice.clone());
+                            let (sig_s, ice_s) = (sig.clone(), ice.clone());
+                            let _ = tauri::async_runtime::spawn_blocking(move || s.reconnected(sig_s, ice_s)).await;
                         }
                         let _ = app.emit("room-updated", view);
                         let _ = app.emit("room-reconnected", serde_json::json!({}));
@@ -795,13 +918,15 @@ async fn room_loop(app: AppHandle, shared: Shared, gen: u64, mut events: tokio::
                             if let Some(target) =
                                 peers.into_iter().find(|p| p.streaming && p.name.eq_ignore_ascii_case(&target_name))
                             {
-                                if let Err(e) = start_watching_peer(&app, &shared, gen, target, sig, ice) {
+                                if let Err(e) = start_watching_peer(&app, &shared, gen, target, sig, ice).await {
+                                    hide_player_window(&app);
                                     let _ = app.emit(
                                         "watch-status",
                                         WatchStatus { ended: Some(e), ..Default::default() },
                                     );
                                 }
                             } else {
+                                hide_player_window(&app);
                                 let _ = app.emit(
                                     "watch-status",
                                     WatchStatus { ended: Some("ended".into()), ..Default::default() },
@@ -826,34 +951,44 @@ async fn room_loop(app: AppHandle, shared: Shared, gen: u64, mut events: tokio::
                 }
             },
             _ = tick.tick() => {
-                let (streamer, viewer, check_discord) = {
+                let (streamer, viewer, watch_discord, excluded_pid) = {
                     let guard = shared.lock().unwrap();
                     let Some(room) = guard.as_ref().filter(|r| r.generation == gen) else { return };
                     (
                         room.streamer.as_ref().map(|s| s.obj.clone()),
                         room.viewer.as_ref().map(|v| v.obj.clone()),
-                        room.discord_missing_at_stream_start && !room.discord_started_late,
+                        room.watch_discord_audio && !room.discord_started_late,
+                        room.excluded_discord_pid,
                     )
                 };
                 ticks += 1;
                 if let Some(s) = streamer {
-                    if check_discord && ticks.is_multiple_of(5) {
+                    if watch_discord && ticks.is_multiple_of(5) {
                         let s_swap = s.clone();
                         let outcome = tauri::async_runtime::spawn_blocking(move || {
-                            let Some(pid) = screenlive_core::procs::discord_root_pid() else {
-                                return Ok(false);
-                            };
-                            s_swap.set_audio_source(screenlive_core::capture::AudioSource::SystemExcept(pid))?;
-                            Ok::<bool, anyhow::Error>(true)
+                            match screenlive_core::procs::discord_root_pid() {
+                                Some(pid) if Some(pid) != excluded_pid => {
+                                    s_swap.set_audio_source(screenlive_core::capture::AudioSource::SystemExcept(pid))?;
+                                    Ok::<DiscordSync, anyhow::Error>(DiscordSync::Excluded(pid))
+                                }
+                                None if excluded_pid.is_some() => Ok(DiscordSync::Cleared),
+                                _ => Ok(DiscordSync::Unchanged),
+                            }
                         })
                         .await;
                         let mut guard = shared.lock().unwrap();
                         if let Some(room) = guard.as_mut().filter(|r| r.generation == gen) {
                             match outcome {
-                                Ok(Ok(true)) => {
+                                Ok(Ok(DiscordSync::Excluded(pid))) => {
+                                    room.excluded_discord_pid = Some(pid);
                                     room.discord_missing_at_stream_start = false;
+                                    room.discord_started_late = false;
                                     room.discord_excluded_live = true;
                                 }
+                                Ok(Ok(DiscordSync::Cleared)) => {
+                                    room.excluded_discord_pid = None;
+                                }
+                                Ok(Ok(DiscordSync::Unchanged)) => {}
                                 Ok(Err(e)) => {
                                     log::warn!("live Discord audio exclusion failed: {e:#}");
                                     room.discord_missing_at_stream_start = false;
@@ -863,16 +998,22 @@ async fn room_loop(app: AppHandle, shared: Shared, gen: u64, mut events: tokio::
                             }
                         }
                     }
-                    let (discord_started_late, discord_excluded_live) = shared
+                    let (discord_started_late, discord_excluded_live, peer_names) = shared
                         .lock()
                         .unwrap()
                         .as_ref()
                         .filter(|r| r.generation == gen)
-                        .map(|r| (r.discord_started_late, r.discord_excluded_live))
-                        .unwrap_or((false, false));
+                        .map(|r| {
+                            let names: std::collections::HashMap<String, String> =
+                                r.peers.iter().map(|p| (p.id.clone(), p.name.clone())).collect();
+                            (r.discord_started_late, r.discord_excluded_live, names)
+                        })
+                        .unwrap_or_default();
 
                     let s_tick = s.clone();
-                    if let Ok(viewers) = tauri::async_runtime::spawn_blocking(move || s_tick.tick()).await {
+                    if let Ok((viewers, telem)) =
+                        tauri::async_runtime::spawn_blocking(move || (s_tick.tick(), s_tick.telemetry())).await
+                    {
                         if ticks.is_multiple_of(15) {
                             s.report_relay_usage();
                         }
@@ -882,14 +1023,53 @@ async fn room_loop(app: AppHandle, shared: Shared, gen: u64, mut events: tokio::
                             viewers.iter().filter(|v| v.codec == encoder::VideoCodec::Av1).count();
                         let h264_viewers =
                             viewers.iter().filter(|v| v.codec == encoder::VideoCodec::H264).count();
+                        let relayed = viewers.iter().filter(|v| v.relayed == Some(true)).count();
+                        let compensated_viewers = viewers.iter().filter(|v| v.reduced_quality).count();
+                        let viewer_details = viewers
+                            .iter()
+                            .map(|v| ViewerDetail {
+                                id: v.id.clone(),
+                                name: peer_names.get(&v.id).cloned().unwrap_or_else(|| v.id.clone()),
+                                codec: match v.codec {
+                                    encoder::VideoCodec::Av1 => "AV1".into(),
+                                    encoder::VideoCodec::H264 => "H.264".into(),
+                                },
+                                tier: v.tier.clone(),
+                                relayed: v.relayed,
+                                reduced_quality: v.reduced_quality,
+                                send_kbps: v.send_kbps,
+                                bytes_sent: v.bytes_sent,
+                                rtt_ms: v.rtt_ms,
+                                jitter_ms: v.jitter_ms,
+                                loss_pct: v.loss_pct,
+                                overruns_total: v.overruns_total,
+                                nack_count: v.nack_count,
+                                waiting_keyframe: v.waiting_keyframe,
+                                degraded: v.degraded,
+                            })
+                            .collect();
                         let _ = app.emit("stream-status", StreamStatus {
                             active: true,
                             encoder: Some(s.encoder.label.to_string()),
                             viewers: viewers.len(),
                             av1_viewers,
                             h264_viewers,
-                            relayed: viewers.iter().filter(|v| v.relayed == Some(true)).count(),
+                            relayed,
                             bitrate_kbps: s.current_bitrate_kbps(),
+                            target_bitrate_kbps: s.target_bitrate_kbps(),
+                            compensated_viewers,
+                            width: telem.width,
+                            height: telem.height,
+                            target_fps: telem.target_fps,
+                            encoded_fps: telem.encoded_fps,
+                            uptime_secs: telem.uptime_secs,
+                            total_upload_kbps: telem.total_upload_kbps,
+                            total_bytes_sent: telem.total_bytes_sent,
+                            total_relay_bytes: telem.total_relay_bytes,
+                            total_overruns: telem.total_overruns,
+                            active_tiers: telem.active_tiers,
+                            auto_compensate: telem.auto_compensate,
+                            viewer_details,
                             rtt_ms,
                             loss_pct,
                             discord_started_late,
@@ -900,16 +1080,27 @@ async fn room_loop(app: AppHandle, shared: Shared, gen: u64, mut events: tokio::
                 }
                 match viewer {
                     Some(v) => {
+                        v.check_stall_and_recover();
                         let stats = v.stats();
                         let frames = stats.video_frames;
-                        let fps = frames.saturating_sub(last_frames) as f64 / last_at.elapsed().as_secs_f64();
-                        (last_frames, last_at) = (frames, Instant::now());
+                        let elapsed = last_at.elapsed().as_secs_f64();
+                        let fps = if elapsed >= 0.05 {
+                            frames.saturating_sub(last_frames) as f64 / elapsed
+                        } else {
+                            0.0
+                        };
                         let v_stats = v.clone();
-                        let (relayed, link) = tauri::async_runtime::spawn_blocking(move || {
-                            (v_stats.is_relayed() == Some(true), v_stats.link_stats())
+                        let (relayed, link, bytes_received) = tauri::async_runtime::spawn_blocking(move || {
+                            (v_stats.is_relayed() == Some(true), v_stats.link_stats(), v_stats.bytes_received())
                         })
                         .await
-                        .unwrap_or((false, Default::default()));
+                        .unwrap_or((false, Default::default(), 0));
+                        let download_kbps = if elapsed >= 0.05 && bytes_received >= last_bytes && last_bytes > 0 {
+                            (((bytes_received - last_bytes) as f64 * 8.0) / elapsed / 1000.0).round() as u32
+                        } else {
+                            0
+                        };
+                        (last_frames, last_bytes, last_at) = (frames, bytes_received, Instant::now());
                         let _ = app.emit("watch-status", WatchStatus {
                             active: true,
                             streamer_id: Some(v.streamer().id.clone()),
@@ -921,10 +1112,16 @@ async fn room_loop(app: AppHandle, shared: Shared, gen: u64, mut events: tokio::
                             relayed,
                             rtt_ms: link.rtt_ms,
                             loss_pct: link.loss_pct,
+                            download_kbps,
+                            jitter_ms: link.jitter_ms,
+                            video_frames: stats.video_frames,
+                            audio_buffers: stats.audio_buffers,
+                            pli_count: stats.pli_count,
+                            bytes_received,
                             ended: None,
                         });
                     }
-                    None => (last_frames, last_at) = (0, Instant::now()),
+                    None => (last_frames, last_bytes, last_at) = (0, 0, Instant::now()),
                 }
             }
         }
@@ -987,6 +1184,8 @@ fn end_stream(app: &AppHandle, shared: &Shared, gen: u64, error: Option<String>)
     let active = {
         let mut guard = shared.lock().unwrap();
         guard.as_mut().filter(|r| r.generation == gen).and_then(|r| {
+            r.watch_discord_audio = false;
+            r.excluded_discord_pid = None;
             r.discord_missing_at_stream_start = false;
             r.discord_started_late = false;
             r.discord_excluded_live = false;
@@ -995,7 +1194,7 @@ fn end_stream(app: &AppHandle, shared: &Shared, gen: u64, error: Option<String>)
     };
     let had_stream = active.is_some();
     if let Some(s) = active {
-        stop_active_in_background(s);
+        stop_active_in_background(s, &STOPPING_STREAMER);
     }
     if had_stream || error.is_some() {
         let _ = app.emit("stream-status", StreamStatus { error, ..Default::default() });
@@ -1015,6 +1214,6 @@ fn end_watch(app: &AppHandle, shared: &Shared, gen: u64, which: &Arc<Viewer>, re
     if let Some(v) = active {
         hide_player_window(app);
         let _ = app.emit("watch-status", WatchStatus { ended: Some(reason), ..Default::default() });
-        stop_active_in_background(v);
+        stop_active_in_background(v, &STOPPING_VIEWER);
     }
 }

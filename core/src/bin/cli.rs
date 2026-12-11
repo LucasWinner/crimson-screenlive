@@ -87,9 +87,12 @@ enum Cmd {
         height: u32,
         #[arg(long, default_value_t = 60)]
         fps: u32,
-        /// Video bitrate in kbps.
-        #[arg(long, default_value_t = 7000)]
-        bitrate: u32,
+        /// Video bitrate in kbps (default 7000; disables auto-bitrate reduction when set).
+        #[arg(long)]
+        bitrate: Option<u32>,
+        /// Disable automatic bitrate reduction on packet loss.
+        #[arg(long)]
+        no_auto_bitrate: bool,
         /// Video codec preference (auto picks hardware AV1 when available).
         #[arg(long, value_enum, default_value = "auto")]
         codec: CodecArg,
@@ -99,6 +102,9 @@ enum Cmd {
         /// Send 720p to viewers connected through the TURN relay.
         #[arg(long)]
         relay_saver: bool,
+        /// Disable automatic per-viewer 720p compensation for struggling viewers.
+        #[arg(long)]
+        no_compensation: bool,
     },
     /// Watch a stream in a room.
     Watch {
@@ -153,48 +159,104 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Stream { room, name, source, monitor, window, audio, audio_app, width, height, fps, bitrate, codec, encoder, relay_saver } => {
+        Cmd::Stream {
+            room,
+            name,
+            source,
+            monitor,
+            window,
+            audio,
+            audio_app,
+            width,
+            height,
+            fps,
+            bitrate,
+            no_auto_bitrate,
+            codec,
+            encoder,
+            relay_saver,
+            no_compensation,
+        } => {
             use screenlive_core::procs::{resolve_audio, AudioChoice};
             let server = Server::with_key(&cli.server, cli.key.as_deref())?;
             let room = match room {
                 Some(r) => r,
                 None => server.create_room().await?,
             };
-            let cfg = StreamConfig {
-                video: match source {
-                    Source::Screen => VideoSource::MonitorIndex(monitor),
-                    Source::Window => {
-                        let hwnd = window.ok_or_else(|| anyhow::anyhow!("--source window needs --window <HWND>"))?;
-                        VideoSource::Window(hwnd)
-                    }
-                    Source::Test => VideoSource::Test,
-                },
-                audio: match audio {
-                    Audio::NoDiscord => resolve_audio(&AudioChoice::AllButDiscord)?,
-                    Audio::App => {
-                        let exe = audio_app.ok_or_else(|| anyhow::anyhow!("--audio app needs --audio-app <exe>"))?;
-                        resolve_audio(&AudioChoice::App(exe))?
-                    }
-                    Audio::System => AudioSource::System,
-                    Audio::Test => AudioSource::Test,
-                    Audio::None => AudioSource::None,
-                },
-                format: VideoFormat { width, height, fps },
-                bitrate_kbps: bitrate,
-                auto_bitrate: true,
-                codec: match codec {
-                    CodecArg::Auto => Codec::Auto,
-                    CodecArg::Av1 => Codec::Av1,
-                    CodecArg::H264 => Codec::H264,
-                },
-                encoder,
-                relay_saver,
+            let codec = match codec {
+                CodecArg::Auto => Codec::Auto,
+                CodecArg::Av1 => Codec::Av1,
+                CodecArg::H264 => Codec::H264,
             };
+            let video = match source {
+                Source::Screen => VideoSource::MonitorIndex(monitor),
+                Source::Window => {
+                    let hwnd = window.ok_or_else(|| anyhow::anyhow!("--source window needs --window <HWND>"))?;
+                    VideoSource::Window(hwnd)
+                }
+                Source::Test => VideoSource::Test,
+            };
+            let audio = match audio {
+                Audio::NoDiscord => resolve_audio(&AudioChoice::AllButDiscord)?,
+                Audio::App => {
+                    let exe = audio_app.ok_or_else(|| anyhow::anyhow!("--audio app needs --audio-app <exe>"))?;
+                    resolve_audio(&AudioChoice::App(exe))?
+                }
+                Audio::System => AudioSource::System,
+                Audio::Test => AudioSource::Test,
+                Audio::None => AudioSource::None,
+            };
+            let bitrate_kbps = bitrate.unwrap_or(7000);
+            let auto_bitrate = bitrate.is_none() && !no_auto_bitrate;
             let joined = server.enter(&room, &name).await?;
-            let streamer = Streamer::new(&cfg, joined.sig, joined.ice)?;
-            let events = joined.events;
+            let (sig, events, ice) = (joined.sig, joined.events, joined.ice);
+            let factories: Vec<String> = match encoder {
+                Some(name) => vec![name],
+                None => {
+                    let list = encoder::candidates_for_codec(codec);
+                    if list.is_empty() {
+                        bail!("no video encoder found for {codec:?}");
+                    }
+                    list.into_iter().map(|s| s.factory.to_string()).collect()
+                }
+            };
+            let mut last_err = None;
+            let mut started = None;
+            for factory in factories {
+                let cfg = StreamConfig {
+                    video: video.clone(),
+                    audio,
+                    format: VideoFormat { width, height, fps },
+                    bitrate_kbps,
+                    auto_bitrate,
+                    codec,
+                    encoder: Some(factory.clone()),
+                    relay_saver,
+                    per_viewer_compensation: !no_compensation,
+                };
+                match Streamer::new(&cfg, sig.clone(), ice.clone()) {
+                    Ok(s) => match s.start_and_verify(Duration::from_millis(1500)) {
+                        Ok(()) => {
+                            s.announce();
+                            started = Some(s);
+                            break;
+                        }
+                        Err(e) => {
+                            log::warn!("encoder {factory} failed to start: {e:#}; trying next fallback");
+                            s.abort_unannounced();
+                            last_err = Some(e);
+                        }
+                    },
+                    Err(e) => {
+                        log::warn!("encoder {factory} failed to build: {e:#}; trying next fallback");
+                        last_err = Some(e);
+                    }
+                }
+            }
+            let streamer = started.ok_or_else(|| {
+                last_err.unwrap_or_else(|| anyhow::anyhow!("no video encoder succeeded"))
+            })?;
             log::info!("encoder: {} ({})", streamer.encoder.label, streamer.encoder.factory);
-            streamer.start()?;
             println!("Streaming in room {room}. Share this code with your friends. Ctrl+C to stop.");
             streamer.run(events).await
         }
